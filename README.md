@@ -4,7 +4,17 @@ Experimental Windows x64 fork of [LarpCity](https://github.com/larpcity/larp) fo
 
 [Quick start](#quick-start) · [Results](#results) · [Corner diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
 
-**Source distribution.** You need your own game files, a compatible Windows runtime and a Pascal conversion setup. The GitHub source ZIP contains no ready-to-play installation, proprietary SDK binaries, saves, generated game shaders or driver caches.
+## Windows download
+
+[Download PIVOPASCAL v0.1.0-beta.1 for Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip) · [Release notes](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.1.0-beta.1)
+
+1. Extract the complete Windows ZIP to a writable folder on an SSD.
+2. Double-click **Run Game Pascal.cmd** in the extracted folder.
+3. Paste your game folder or the full path to `game_scarlett_master.exe` and press Enter.
+
+The first run builds local shader and pipeline caches. Keep the folder for future runs. The release includes the runtime and replacement shaders. It requires your own compatible game files. Visibility coverage can differ until local conversions are available.
+
+**Building from the source ZIP.** You need your own game files, a compatible Windows runtime and a Pascal conversion setup. The GitHub source ZIP contains no ready-to-play installation, proprietary SDK binaries, saves, generated game shaders or driver caches.
 
 ## Quick start
 
@@ -65,7 +75,7 @@ The reference session recorded 20,365,886 direct and 92,143,621 indirect Corner 
 
 ## Build from source
 
-Use an **x64 Native Tools Command Prompt for VS 2022** with the Windows SDK, MSVC, MASM, Rust via rustup and `dxc.exe` on PATH. The toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). The proxy regression test also uses Node.js.
+Use an **x64 Native Tools Command Prompt for VS 2022** with the Windows SDK, MSVC, MASM, Rust via rustup and `dxc.exe` on PATH. Build the bundled converter separately with `cargo build --manifest-path tools/pascal-corner/conv/Cargo.toml --release --locked` and copy `tools/pascal-corner/conv/target/release/meshemu-conv.exe` to `meshemu/tools/` with the DXC runtime. The toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). The proxy regression test also uses Node.js.
 
 ```bat
 cargo build --locked --release -p larp
