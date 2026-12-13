@@ -1419,6 +1419,7 @@ struct Presenting {
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
+    cadence: crate::fgcadence::Cadence,
     last: Option<Instant>,
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
@@ -1618,6 +1619,7 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            cadence: Default::default(),
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
@@ -2430,13 +2432,15 @@ pub(crate) fn present(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
-    if let Some(last) = p.last.replace(now) {
+    let cadence_ok = if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
-    }
+        if let Some(interval) = p.cadence.observe(p.step) {
+            p.interval = interval;
+            true
+        } else {
+            false
+        }
+    } else { true };
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2445,7 +2449,7 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain {
+    if plain || !cadence_ok {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2510,7 +2514,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -2768,7 +2772,7 @@ fn pace_from_made() -> bool {
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
-    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+    crate::fgcadence::clamp_step(step)
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
@@ -3368,7 +3372,7 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
-        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(250));
     }
 
     #[test]

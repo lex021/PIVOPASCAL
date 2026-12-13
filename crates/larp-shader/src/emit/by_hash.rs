@@ -460,6 +460,237 @@ pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 /// pass makes NVIDIA's D3D12 compiler refuse its otherwise valid DXIL.
 const DISABLED_SHADER_OPT: &[(u64, u32)] = include!("by_hash/disabled_shader_opt.rs");
 
+// Only the measured material programs and Gather_Classified_0..31.
+const PROFILED: &[u64] = &[
+    0x0184869d6e47e5fa,
+    0x037ba4fa5aecbf89,
+    0x0a4eca09cad151c0,
+    0x0f875cb82084eaae,
+    0x19acd330dacc8f32,
+    0x26cf79a814c4a7c8,
+    0x2862e80ae0bfbd1f,
+    0x2af15279e972b948,
+    0x3084ebdc38f9b9ec,
+    0x3b8e20bfbc47af72,
+    0x43fc2af1f70920f1,
+    0x47ec43235084505f,
+    0x481d8caa494c661c,
+    0x59b1ba494f18c894,
+    0x5d31643ffcd84085,
+    0x60aa3af524b8e3d4,
+    0x64ea0f3428db6a24,
+    0x6539386abadf88c7,
+    0x659fe9cae59dbd88,
+    0x7115e46a79c78f98,
+    0x756fa3f4e4b4e935,
+    0x776d835da5ffa646,
+    0x7c1419b5888b6d38,
+    0x7c649c422f6208e4,
+    0x84eafa50504bc9ef,
+    0x85f8e9aba7fde2a6,
+    0x87df99711607dd60,
+    0x8a7b68076089f7a8,
+    0x8bbcbda6008eaa37,
+    0x90f66a7ce8cd6085,
+    0x915ed81ea580a276,
+    0x919bafe017d59512,
+    0x9c6637ef8c1f1d96,
+    0xa76402b7158613cf,
+    0xb3077d23eaff71b8,
+    0xb4939788e50c1ed7,
+    0xbba90b2f0ff2eada,
+    0xbc6ca78d5425c179,
+    0xc33149466b5352ed,
+    0xc7feccae4e01e454,
+    0xce30cb330ef34306,
+    0xd4f7cbbbf181e452,
+    0xd9fcb8a4425fc59b,
+    0xdb18772fff8e2c62,
+    0xdd1a1a8167ae636e,
+    0xdf3aef23e6df0b24,
+    0xe5008781a83e9e6d,
+    0xede59e0c382bd4d9,
+];
+// Shader programs from the gameplay profile, scoped to the fast address variant.
+pub(super) fn is_gather(h: u64) -> bool {
+    const GATHER: &[u64] = &[
+        0x0184869d6e47e5fa,
+        0x037ba4fa5aecbf89,
+        0x0a4eca09cad151c0,
+        0x26cf79a814c4a7c8,
+        0x2862e80ae0bfbd1f,
+        0x481d8caa494c661c,
+        0x5d31643ffcd84085,
+        0x756fa3f4e4b4e935,
+        0x776d835da5ffa646,
+        0x7c1419b5888b6d38,
+        0x84eafa50504bc9ef,
+        0x85f8e9aba7fde2a6,
+        0x87df99711607dd60,
+        0x8a7b68076089f7a8,
+        0x8bbcbda6008eaa37,
+        0x90f66a7ce8cd6085,
+        0x915ed81ea580a276,
+        0x919bafe017d59512,
+        0x9c6637ef8c1f1d96,
+        0xa76402b7158613cf,
+        0xb3077d23eaff71b8,
+        0xb4939788e50c1ed7,
+        0xbba90b2f0ff2eada,
+        0xbc6ca78d5425c179,
+        0xc33149466b5352ed,
+        0xc7feccae4e01e454,
+        0xce30cb330ef34306,
+        0xdb18772fff8e2c62,
+        0xdd1a1a8167ae636e,
+        0xdf3aef23e6df0b24,
+        0xe5008781a83e9e6d,
+        0xede59e0c382bd4d9,
+    ];
+    GATHER.binary_search(&h).is_ok()
+}
+
+pub(super) fn fast_address(h: u64) -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const HOT: &[u64] = &[
+        0x00167d58cc5a78d7,
+        0x03e3e26783a5799b,
+        0x0452fc2d2e2fc4c3,
+        0x06cf47dbd76827cd,
+        0x098fc28e44347a00,
+        0x0a5d4f9047b3dce4,
+        0x0a5ecfee6b79e13b,
+        0x0c028454b58543f0,
+        0x0e366d15868e17bd,
+        0x0e90505eff274aa4,
+        0x0f875cb82084eaae,
+        0x128424b3011dae43,
+        0x14264103296aa43a,
+        0x17af15c4015cb4b6,
+        0x17e736204a05a105,
+        0x19acd330dacc8f32,
+        0x1c4b3c0547e3e6fa,
+        0x21d27f785da6d2b1,
+        0x24da8a76ee9d2bda,
+        0x24f989b98dcb03f0,
+        0x27eda70a9b51b1b7,
+        0x2af15279e972b948,
+        0x2c21eabe9e9c0bd4,
+        0x2f03a2df10503cef,
+        0x2fa2f94f560faf39,
+        0x2fe078146e7045ff,
+        0x3084ebdc38f9b9ec,
+        0x369cbe906ea72764,
+        0x36e010b53acffd77,
+        0x39f0e9aeb156a61c,
+        0x3a79195f06d3ed85,
+        0x3b8e20bfbc47af72,
+        0x3cf39f4495b908d0,
+        0x3d002bca51069e01,
+        0x3e28ebd6128bd351,
+        0x43fc2af1f70920f1,
+        0x47ec43235084505f,
+        0x4a1a6cda9de2974b,
+        0x4fb416369fc50b6e,
+        0x512416d975ace48b,
+        0x55679a0547649d0b,
+        0x577248728544d74b,
+        0x59b1ba494f18c894,
+        0x5a51983c7d66607b,
+        0x5b6eed17c131f881,
+        0x5ed77e9e8f084dea,
+        0x60aa3af524b8e3d4,
+        0x627936a28dc0045d,
+        0x64ea0f3428db6a24,
+        0x6539386abadf88c7,
+        0x65de113e23fa4fdd,
+        0x660814153af43185,
+        0x6bb493a39685ddcc,
+        0x6f225b641c5b0708,
+        0x7168dd781ca7efb9,
+        0x73ac67482f6b6a5d,
+        0x77a7af30c430cd16,
+        0x7b2c3c1db2298f44,
+        0x804b342cb4b9d1e9,
+        0x8080af82aaac33df,
+        0x82a2ad6d07417d36,
+        0x87bf9e3f2bf2f052,
+        0x89d08e561897d4e5,
+        0x8cb27ccf2d50c606,
+        0x8dd8d739047fe557,
+        0x8e9fa5ede09d77c5,
+        0x8f9eb68d0c6dd5cf,
+        0x9209777e8face9dd,
+        0x922e1d0ee1e19a85,
+        0x9f017d9011377efa,
+        0xa1f6cdf8874960a9,
+        0xa53a7977fe762268,
+        0xa929109552ce1e84,
+        0xab5455fc6abb804f,
+        0xab619d0b7b7684d2,
+        0xae83305f523f4b1b,
+        0xaf2fa61072fabb44,
+        0xb3e7781d53ff8326,
+        0xb48d48f8304e5bd3,
+        0xb80cd30e37e3fa05,
+        0xba8d7e9186d13c60,
+        0xbad01f53f53248e5,
+        0xbe6ce5d849d51127,
+        0xc381deaed1adb29e,
+        0xc47e03e0e3946741,
+        0xc9da71da40af2e28,
+        0xcabb87599722e59a,
+        0xcb6adcc6da2613ff,
+        0xcb90a66c7fe122aa,
+        0xcbf9b65f2249ba96,
+        0xcc7b23cc0b6a8eba,
+        0xcd5aaf9ca7c2d8ee,
+        0xd3e44e754b3eb6aa,
+        0xd4f7cbbbf181e452,
+        0xd9fcb8a4425fc59b,
+        0xda1656ad2910e4c7,
+        0xe07a678d3f79d4cd,
+        0xe35b7de6a9d2bfd4,
+        0xeae3498e6553afa8,
+        0xebe4e53f031f5249,
+        0xf1eff11f31566a6e,
+        0xf64bac83df2ea939,
+        0xf753697c1c03772b,
+        0xf7c4f227a2a4c4b2,
+        0xf8f50ab85e7b10bb,
+        0xfd3c748e840337a9,
+        0xfdd56d97a806bcca,
+        0xffdb43445541c981,
+    ];
+    *ENABLE.get_or_init(|| std::env::var("LARP_FAST_ADDRESS").is_ok_and(|v| v == "1"))
+        && (heavy_native(h) || HOT.binary_search(&h).is_ok() || is_gather(h))
+}
+
+pub(super) fn gather_bindings(h: u64) -> bool {
+    (is_gather(h) && fast_address(h)) || matches!(h,
+        0x34fb51b8a0312e82 | 0x06bb6e728c7c99bf)
+}
+
+// Pure handle hoisting and guarded reuse. Keep native wave, precision and mip rules.
+fn heavy_native(h:u64)->bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    matches!(h,0x117143a278e9a631 | 0x2f03a2df10503cef | 0x2da4beb386509b77) && *ON.get_or_init(||std::env::var("LARP_NATIVE_COMPUTE").is_ok_and(|v|v=="1"))
+}
+pub(super) fn tuned(h: u64) -> bool {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLE.get_or_init(|| std::env::var("LARP_PROFILE_TUNED").is_ok_and(|v| v == "1"))
+        && (heavy_native(h) || PROFILED.binary_search(&h).is_ok())
+}
+// Fingerprint the same decision to avoid reusing pre-optimisation blobs.
+pub(super) fn corner_passes(h: u64) -> u32 {
+    if tuned(h) { return super::bitcode::opt::HOIST | super::bitcode::opt::GUARDED; }
+    if !matches!(h, 0xd4f7cbbbf181e452 | 0x19acd330dacc8f32) { return 0; }
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ACTIVE.get_or_init(|| std::env::var("LARP_CORNER_PIXEL").is_ok_and(|v| v == "1")) {
+        super::bitcode::opt::HOIST | super::bitcode::opt::GUARDED
+    } else { 0 }
+}
+
 pub(super) fn disabled_shader_opt(h: u64) -> u32 {
     DISABLED_SHADER_OPT
         .iter()
@@ -761,6 +992,20 @@ fn rules_digest_with_scoped(
     if features.backward_branch || has_site {
         push_tag!(17);
         f.bytes(scoped_counted);
+        any = true;
+    }
+    if tuned(h) {
+        f.u64(0x5053_4c01);
+        any = true;
+    }
+    if fast_address(h) || gather_bindings(h) {
+        f.u64(if gather_bindings(h) { 0x4144_5203 } else { 0x4144_5201 });
+        any = true;
+    }
+    let extra = corner_passes(h);
+    if extra != 0 {
+        f.u64(0x4350_4958);
+        f.u32(extra);
         any = true;
     }
     let disabled_opt = disabled_shader_opt(h);

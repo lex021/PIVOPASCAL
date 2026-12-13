@@ -318,7 +318,7 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false) || std::env::var("LARP_DSTORAGE_SIDE_BY_SIDE").is_ok_and(|v|v=="0")), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`

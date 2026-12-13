@@ -4,6 +4,36 @@ use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
 use super::{Fallback, GraphicsState, with_rect_fallback};
 
+#[test]
+fn visibility_guard_rejects_order_dependent_draws() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mesh = "adc5c689b0552cc2";
+    let pixel = "64ea0f3428db6a24";
+    let eligible = |g: &GraphicsState| super::visibility_eligible(g, mesh, pixel, "1");
+    let mut g = GraphicsState::default();
+    g.samples.Count = 1;
+    g.targets.NumRenderTargets = 3;
+    g.depth.DepthEnable = true.into();
+    g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+    assert!(eligible(&g));
+    assert!(!super::visibility_eligible(&g, mesh, "unknown", "1"));
+    assert!(!super::visibility_eligible(&g, mesh, pixel, "0"));
+    g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    assert!(!eligible(&g));
+    g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    g.depth.StencilEnable = true.into();
+    assert!(!eligible(&g));
+    g.depth.StencilEnable = false.into();
+    g.blend.IndependentBlendEnable = true.into();
+    g.blend.RenderTarget[2].BlendEnable = true.into();
+    assert!(!eligible(&g));
+    g.blend.RenderTarget[2].BlendEnable = false.into();
+    assert!(eligible(&g));
+    g.targets.NumRenderTargets = 0;
+    assert!(!eligible(&g));
+}
+
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
 fn state_with(fields: &[[u32; 6]]) -> GraphicsState {

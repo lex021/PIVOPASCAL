@@ -39,12 +39,12 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; KINDS.len()]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new(std::array::from_fn(|_| Vec::new())) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
@@ -62,7 +62,7 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);

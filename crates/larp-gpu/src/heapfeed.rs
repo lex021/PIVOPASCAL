@@ -568,14 +568,14 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, now: u64, pressure: bool) {
     let mut released = match FEED.try_lock() {
-        Ok(mut feed) => feed.staging.trim(finished, now).len(),
+        Ok(mut feed) => feed.staging.trim_with_pressure(finished, now, pressure).len(),
         Err(_) => return,
     };
     for shard in shards() {
         if let Ok(mut shard) = shard.try_lock() {
-            released += shard.staging.trim(finished, now).len();
+            released += shard.staging.trim_with_pressure(finished, now, pressure).len();
         }
     }
     if released != 0 {

@@ -1629,13 +1629,16 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let padded = u64::from(size).next_multiple_of(256);
+    let Some((buffer, offset, _, to)) = list.scratch_view(padded) else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
+    // SAFETY: `padded` bytes of the list's scratch memory, which it holds
     // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
+    let into = unsafe { std::slice::from_raw_parts_mut(to, padded as usize) };
+    let (into, tail) = into.split_at_mut(size as usize);
+    tail.fill(0);
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
@@ -2967,6 +2970,7 @@ impl State {
         stride: u32,
         records: u32,
         vertices: u32,
+        counter: Option<(&ID3D12Resource, u64)>,
     ) -> Option<(ID3D12Resource, u64)> {
         if records == 0
             || records > crate::meshemu::JOBS
@@ -2980,15 +2984,15 @@ impl State {
         }
         if let Some(batch) = &mut self.corner_batch
             && batch.valid(list)
-            && let Some(at) = batch.place_range(args.id(), offset, stride, records, vertices)
+            && let Some(at) = batch.place_range(args.id(), offset, stride, records, vertices, counter)
         {
             return Some((batch.scratch.clone(), at));
         }
         self.close_corner_batch();
-        let mut batch = crate::meshemu::Batch::open(list, args)?;
+        let mut batch = crate::meshemu::Batch::open(list, args, counter.map(|(b, _)| b))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = batch.place_range(args.id(), offset, stride, records, vertices)?;
+        let at = batch.place_range(args.id(), offset, stride, records, vertices, counter)?;
         let scratch = batch.scratch.clone();
         self.corner_batch = Some(batch);
         Some((scratch, at))
@@ -4048,8 +4052,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep_pair(&p.pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -5108,6 +5111,7 @@ impl State {
                 unsafe {
                     let mut base = 0;
                     while base < x {
+                        crate::cardzones::export::command(list, "compute", None);
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
                         list.list
                             .Dispatch((x - base).min(crate::indirect::PART), y, z);
@@ -5118,7 +5122,11 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                crate::cardzones::export::command(list, "compute", None);
+                // SAFETY: an open list with everything set.
+                unsafe { list.list.Dispatch(x, y, z) }
+            },
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -5323,9 +5331,13 @@ impl State {
         // Variants of the miss program bind the rays' image elsewhere than
         // the usual place: the first 2D R11G11B10 image they write (Hydra).
         let image = match role {
-            Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
-                scan(ResourceType::Uav, &|d| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
-            }),
+            Role::Miss => {
+                let rays = |d: &D3D12_RESOURCE_DESC| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+                        && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+                };
+                entry(ResourceType::Uav, at).filter(|(d, _)| rays(d)).or_else(|| scan(ResourceType::Uav, &rays))
+            }
             _ => entry(ResourceType::Uav, at),
         };
         // A 32-bit depth of twice the rays' image each way: the picture's.
@@ -6539,6 +6551,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
+                    crate::cardzones::export::command(list, "mesh-direct", None);
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
@@ -6768,6 +6781,7 @@ impl State {
         // and any indirect arguments; the dispatch stays within the buffer.
         unsafe {
             l.ResourceBarrier(&[transition(common, uav)]);
+            crate::cardzones::export::command(list, "split-compute", indirect.map(|_| 1));
             if let Some((commands, offset, dispatch)) = indirect {
                 l.ExecuteIndirect(dispatch, 1, commands, offset, Some(commands), offset + crate::indirect::MESH_ACTIVE_COUNT);
             } else {
@@ -6787,6 +6801,7 @@ impl State {
                     SizeInBytes: bytes,
                     Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 }));
+                crate::cardzones::export::command(list, "split-draw", indirect.map(|_| 1));
                 if let Some(((commands, offset, _), draw)) = indirect.zip(draw.as_ref()) {
                     l.ExecuteIndirect(draw, 1, commands, offset + 12, Some(commands), offset + crate::indirect::MESH_ACTIVE_COUNT);
                 } else {
@@ -6835,20 +6850,14 @@ impl State {
         }
         let draw = host_signature(0, crate::meshemu::SLOT).ok_or("draw signature unavailable")?;
         let offset = args.offset(address);
-        let previous = self.corner_batch.as_mut().filter(|batch| batch.valid(list))
-            .and_then(|batch| batch.place_range(args.id(), offset, stride, max, vertices).map(|at| (batch.scratch.clone(), at)));
-        let (scratch, at) = if let Some(previous) = previous {
-            previous
-        } else {
-            self.corner_batch = None;
-            let mut batch = crate::meshemu::Batch::open(list, args).ok_or("conversion batch unavailable")?;
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
-            let at = batch.place_range(args.id(), offset, stride, max, vertices).ok_or("invalid argument range")?;
-            let scratch = batch.scratch.clone();
-            self.corner_batch = Some(batch);
-            (scratch, at)
-        };
+        let (scratch, at) = self.corner_arguments(list, args, offset, stride, max, vertices, count)
+            .or_else(|| {
+                self.close_corner_batch();
+                let out = crate::meshemu::direct_arguments(list, (&args.buffer, offset), count, stride, max, vertices)?;
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                Some(out)
+            }).ok_or("Corner argument conversion unavailable")?;
         if !self.bind(list, corner, false) {
             return Err("Corner pipeline bind failed");
         }
@@ -6857,6 +6866,16 @@ impl State {
         // these draw arguments belong to this list and are ready before it.
         // The title's optional count preserves min(max, GPU count).
         let (count_buffer, count_offset) = count.map_or((None, 0), |(buffer, offset)| (Some(buffer), offset));
+        if let Some(depth) = &corner.visibility {
+            crate::cardzones::export::command(list, "corner-depth", Some(max));
+            // SAFETY: same root signature, immutable indirect arguments and count.
+            unsafe {
+                list.list.SetPipelineState(depth);
+                list.list.ExecuteIndirect(&draw, max, &scratch, at, count_buffer, count_offset);
+                list.list.SetPipelineState(&corner.pso);
+            }
+        }
+        crate::cardzones::export::command(list, "corner", Some(max));
         unsafe { list.list.ExecuteIndirect(&draw, max, &scratch, at, count_buffer, count_offset) };
         let n = crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
@@ -7035,6 +7054,7 @@ impl State {
             } else {
                 l.ResourceBarrier(&[geometry_write]);
             }
+            crate::cardzones::export::command(list, "fallback-compute", match &record { MeshRecord::Groups(_) => None, MeshRecord::Indirect(..) => Some(1), MeshRecord::Batched { records, .. } => Some(*records) });
             match record {
                 MeshRecord::Groups(groups) => l.Dispatch(groups, 1, 1),
                 MeshRecord::Indirect(commands, at, dispatch, _) => {
@@ -7067,6 +7087,7 @@ impl State {
         }
         let drawn = self.bind_from(list, p, false, false, Some((address, None)));
         if drawn {
+            crate::cardzones::export::command(list, "fallback-draw", match &record { MeshRecord::Groups(_) => None, MeshRecord::Indirect(..) => Some(1), MeshRecord::Batched { records, .. } => Some(*records) });
             self.targets_used(list);
             // SAFETY: the graphics pass reads the geometry as a triangle list.
             unsafe {
@@ -8762,6 +8783,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe {
+                crate::cardzones::export::command(list, "graphics", None);
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
@@ -9131,6 +9153,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe {
+                crate::cardzones::export::command(list, "indexed", None);
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
@@ -9279,8 +9302,21 @@ impl State {
                 count.refresh(list, *address, 4, Ask::sized(Who::Indirect, 4));
             }
             let host_count = counter.as_ref().map(|(copy, address)| (&copy.buffer, copy.offset(*address)));
-            let corner = if max > crate::meshemu::JOBS {
-                Err("too many records for a conversion batch")
+            // Prefer a certified indexed translation for single, read-only
+            // indexed families. Larger or stateful calls keep their own route.
+            let indexed = wave_routes() && max == 1 && stride >= 12 && stride.is_multiple_of(4)
+                && !list.queries().open() && !p.quad_stage && !self.quad_pipeline(p).quad_stage
+                && !pipeline_may_write(p) && p.mesh_fallback.as_ref().is_some_and(|m|
+                    m.split.is_some() && !m.preserves_primitive_ids && !pipeline_may_write(&m.compute)
+                    && matches!(m.source.hash.as_str(), "da22b2adfd4f76d3" | "7cf19b4fb4254927" |
+                        "d27a28b2a81e6227" | "0a2ea81ca59d6510" | "fd08d25a8c755b78"));
+            if indexed {
+                let result = self.draw_mesh_indirect(list, p, (&args, arguments, remaining), host_count, stride, max);
+                self.queried(list, result);
+                return result.then_some(true).ok_or("indexed mesh draw failed");
+            }
+            let corner = if max > crate::meshemu::DIRECT_MAX {
+                Err("too many records for conversion")
             } else if stride < 12 || !stride.is_multiple_of(4) {
                 Err("invalid mesh argument stride")
             } else if host_count.is_some_and(|(_, offset)| !offset.is_multiple_of(4)) {
@@ -9329,22 +9365,20 @@ impl State {
                 && let Some(draw) = host_signature(DRAW, meshemu::SLOT)
             {
                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-                let batched = if !isolated && counter.is_none() && max <= meshemu::JOBS {
-                    self.corner_arguments(list, &args, offset, stride, max, vertices)
+                if let Some((copy, address)) = &counter {
+                    copy.refresh(list, *address, 4, Ask::sized(Who::Indirect, 4));
+                }
+                let gpu_count = counter.as_ref().map(|(copy, address)| (&copy.buffer, copy.offset(*address)));
+                let batched = if !isolated && max <= meshemu::JOBS {
+                    self.corner_arguments(list, &args, offset, stride, max, vertices, gpu_count)
                 } else {
                     None
                 };
                 let used_batch = batched.is_some();
                 let output = batched.or_else(|| {
                     self.close_corner_batch();
-                    if let Some((copy, address)) = &counter {
-                        copy.refresh(list, *address, 4, Ask::sized(Who::Indirect, 4));
-                    }
                     let out = meshemu::direct_arguments(
-                        list,
-                        (&args.buffer, offset),
-                        counter.as_ref().map(|(copy, address)| (&copy.buffer, copy.offset(*address))),
-                        stride, max, vertices,
+                        list, (&args.buffer, offset), gpu_count, stride, max, vertices,
                     )?;
                     self.host_pipeline = 0;
                     self.host_roots[1] = 0;
@@ -9354,9 +9388,25 @@ impl State {
                     if self.prepare_for(list, false, true) != Prepare::Ready {
                         return Err("corner mesh pipeline bind failed");
                     }
+                    if let Some(depth) = &p.visibility
+                        && !may_write && !list.queries().open() && !self.quad_pipeline(p).quad_stage
+                    {
+                        crate::cardzones::export::command(list, "corner-depth", Some(max));
+                        // SAFETY: restore the cached PSO before the normal draw.
+                        unsafe {
+                            list.list.SetPipelineState(depth);
+                            list.list.ExecuteIndirect(
+                                &draw, max, &scratch, at,
+                                counter.as_ref().map(|(copy, _)| &copy.buffer),
+                                counter.as_ref().map_or(0, |(copy, address)| copy.offset(*address)),
+                            );
+                            list.list.SetPipelineState(&p.pso);
+                        }
+                    }
                     // SAFETY: the proxy installed this pipeline's corner VS.
                     // Conversion writes the scratch records in the original order.
                     unsafe {
+                        crate::cardzones::export::command(list, "corner", Some(max));
                         list.list.ExecuteIndirect(
                             &draw, max, &scratch, at,
                             counter.as_ref().map(|(copy, _)| &copy.buffer),
@@ -9366,7 +9416,7 @@ impl State {
                     if isolated {
                         meshemu::note(Conversion::PixelStores, max);
                     } else if counter.is_some() {
-                        meshemu::note(Conversion::Counted, max);
+                        meshemu::note(if used_batch { Conversion::CountBatch } else { Conversion::Counted }, max);
                     } else if !used_batch {
                         meshemu::note(Conversion::Direct, max);
                     }
@@ -9374,6 +9424,7 @@ impl State {
                         meshemu::DRAWN.fetch_add(u64::from(max), Ordering::Relaxed);
                         DRAWN.fetch_add(u64::from(max), Ordering::Relaxed);
                     } else {
+                        meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
                         DRAWN.fetch_add(1, Ordering::Relaxed);
                     }
                     self.queried(list, true);
@@ -9405,6 +9456,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let packed_parts = parts.as_ref().and_then(|((param, word), _)| {
+            if !wave_routes() || list.queries().open() { return None; }
+            counted_parts(p, *param, *word)
+        });
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -9424,7 +9479,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                if packed_parts.is_some() { crate::indirect::bound_split_mode(list, (&args.buffer, offset), true) } else { crate::indirect::bound_split(list, (&args.buffer, offset)) }
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -9519,6 +9574,11 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
+                if let Some(packed) = &packed_parts {
+                    crate::cardzones::export::command(list, "compute-counted", Some(crate::indirect::SPLIT));
+                    list.list.ExecuteIndirect(packed, crate::indirect::SPLIT, &bounded, at,
+                        Some(&bounded), at + crate::indirect::PART_COUNT_AT);
+                } else {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(
                         *param,
@@ -9526,12 +9586,15 @@ impl State {
                         *dword,
                     );
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    crate::cardzones::export::command(list, "compute-split", Some(1));
                     list.list
                         .ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                }
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
+                crate::cardzones::export::command(list, if kind == MESH { "mesh-proxy" } else if kind == DISPATCH { "compute" } else { "graphics" }, Some(max));
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
@@ -9674,6 +9737,41 @@ fn split_report(frames: f64) {
 /// Where a compute pipeline's program takes the number of its first thread
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
+fn wave_routes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WAVE_ROUTES").is_ok_and(|s| s == "1"))
+}
+
+fn counted_parts(p: &HostPipeline, param: u32, word: u32) -> Option<ID3D12CommandSignature> {
+    use windows::core::Interface;
+    type Entry = (ID3D12RootSignature, u32, u32, Option<ID3D12CommandSignature>);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.iter().find(|e| e.0.as_raw() == p.root.as_raw() && e.1 == param && e.2 == word) {
+            return entry.3.clone();
+        }
+        let args = [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                        RootParameterIndex: param, DestOffsetIn32BitValues: word, Num32BitValuesToSet: 1,
+                    },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+        ];
+        let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 16, NumArgumentDescs: 2, pArgumentDescs: args.as_ptr(), NodeMask: 0 };
+        let mut signature = None;
+        // SAFETY: descriptors live through creation; keep the signature and its root alive.
+        unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, &p.root, &mut signature) }.ok()?;
+        cache.push((p.root.clone(), param, word, signature.clone()));
+        signature
+    })
+}
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;

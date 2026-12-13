@@ -67,8 +67,7 @@ const MOST: u64 = 32 << 20;
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
 fn piece_len(size: u64) -> Option<u64> {
-    let len = size.max(1).next_multiple_of(STEP);
-    (len <= MOST).then_some(len)
+    (size <= MOST).then(|| size.max(1).next_multiple_of(STEP))
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -86,23 +85,26 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    CardTiles = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::CardTiles) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
 
 struct Heap<T = ID3D12Heap> {
+    size: u64,
+    empty_since: Option<u64>,
     heap: T,
     free: Free,
 }
 
 impl<T> Heap<T> {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -127,12 +129,18 @@ impl Free {
         }
     }
 
-    /// The first free piece at least `len` long: its offset and length.
+    /// The smallest free piece at least `len` long: its offset and length.
     fn fit(&self, len: u64) -> Option<(u64, u64)> {
-        self.pieces
-            .iter()
-            .find(|&(_, &n)| n >= len)
-            .map(|(&at, &n)| (at, n))
+        let mut best = None;
+        for (&at, &n) in &self.pieces {
+            if n == len {
+                return Some((at, n));
+            }
+            if n > len && best.is_none_or(|(_, old)| n < old) {
+                best = Some((at, n));
+            }
+        }
+        best
     }
 
     /// `len` bytes taken from the front of the free piece of `n` at `at` ([`Free::fit`]'s).
@@ -260,6 +268,7 @@ impl<T: Clone> Pool<T> {
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = self.heaps[i].as_mut()
         {
+            h.empty_since = None;
             h.free.take(at, n, len);
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
@@ -267,8 +276,8 @@ impl<T: Clone> Pool<T> {
     }
 }
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
+static POOLS: Mutex<[Pool; 5]> = Mutex::new(
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 5],
 );
 
 #[cfg(test)]
@@ -276,9 +285,9 @@ pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
-static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -301,10 +310,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    let physical = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    let size = allocation_size(kind, physical, crate::cardmem::room().1, len);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -338,17 +349,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if matches!(kind, Kind::Card | Kind::CardTiles) { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
+        size,
+        empty_since: None,
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        free: Free::first_taken(size, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -385,6 +398,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if h.empty() { h.empty_since = Some(crate::host::now_ms()); }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -394,10 +408,66 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        let place = if (kind == Kind::Card as usize || kind == Kind::CardTiles as usize) { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+fn heap_size_for(kind: Kind, physical: u64) -> u64 {
+    if matches!(kind, Kind::Card | Kind::CardTiles) && physical != 0 && physical < (10 << 30) { 64 << 20 } else { HEAP }
+}
+
+fn allocation_size(kind: Kind, physical: u64, room: Option<u64>, len: u64) -> u64 {
+    let normal = heap_size_for(kind, physical);
+    if !matches!(kind, Kind::Card | Kind::CardTiles) {
+        return normal.max(len);
+    }
+    let cap = room.map_or(normal, |room| (room / STEP * STEP).clamp(16 << 20, normal));
+    cap.max(len)
+}
+
+fn reclaim_idle_heap(empty: bool, since: Option<u64>, now: u64, pressured: bool) -> bool {
+    pressured && empty && since.is_some_and(|at| now.saturating_sub(at) >= 10_000)
+}
+
+#[test]
+fn empty_spares_are_reclaimed_only_after_idle_time_and_pressure() {
+    assert!(!reclaim_idle_heap(false, Some(0), 60_000, true));
+    assert!(!reclaim_idle_heap(true, None, 60_000, true));
+    assert!(!reclaim_idle_heap(true, Some(100), 10_099, true));
+    assert!(reclaim_idle_heap(true, Some(100), 10_100, true));
+    assert!(!reclaim_idle_heap(true, Some(100), 60_000, false));
+}
+
+pub(crate) fn trim_idle(card_pressure: bool, commit_pressure: bool, now: u64) {
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            let card = (kind == Kind::Card as usize || kind == Kind::CardTiles as usize);
+            let pressured = if card { card_pressure } else { commit_pressure };
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(|h| reclaim_idle_heap(h.empty(), h.empty_since, now, pressured)) {
+                    if let Some(heap) = slot.take() {
+                        released.push((card, heap));
+                    }
+                }
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let count = released.len();
+    for (card, heap) in released {
+        let place = if card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        bytes += heap.size;
+        crate::hostmem::heap_of_pieces_gone(place, heap.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(heap);
+    }
+    if count != 0 {
+        tracing::info!(heaps = count, released_mb = bytes >> 20, "memory maintenance: released idle spare buffer heaps");
     }
 }
 
@@ -577,6 +647,8 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let kind=if kind==Kind::Card && *SPLIT.get_or_init(|| std::env::var("LARP_TILE_HEAPS").map_or(true,|v| v!="0")) {Kind::CardTiles} else {kind};
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
@@ -672,7 +744,7 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap { size: HEAP, empty_since: None, heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -798,6 +870,18 @@ mod tests {
         free.give_back(0, MOST);
         assert!(free.empty(MOST));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+    }
+
+    #[test]
+    fn best_fit_preserves_large_contiguous_ranges() {
+        let mut free = Free::first_taken(12 * STEP, 12 * STEP);
+        free.give_back(0, 5 * STEP);
+        free.give_back(7 * STEP, 2 * STEP);
+        let (at, n) = free.fit(2 * STEP).unwrap();
+        assert_eq!((at, n), (7 * STEP, 2 * STEP));
+        free.take(at, n, 2 * STEP);
+        assert_eq!(free.fit(5 * STEP), Some((0, 5 * STEP)));
+        assert_eq!(piece_len(u64::MAX), None);
     }
 
     #[test]

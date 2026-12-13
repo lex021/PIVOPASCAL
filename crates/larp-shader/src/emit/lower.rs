@@ -5527,6 +5527,16 @@ impl<'a> Lower<'a> {
                 ms.max_primitives,
                 s.lds_dwords,
             );
+            // Corner rewrites a mesh group into independent VS invocations.
+            // A synthetic thread-zero broadcast would introduce LDS and a
+            // barrier into an otherwise independent shader. Use the existing
+            // static prologue in that case, never strip real game LDS.
+            if ms.lds_bytes == 0
+                && mesh_alloc.as_ref().is_some_and(|plan| plan.lds_slot.is_some())
+                && std::env::var_os("LARP_MESH_CORNER").is_some_and(|v| v == "1")
+            {
+                mesh_alloc = None;
+            }
             if let Some(plan) = &mesh_alloc
                 && let Some(slot) = plan.lds_slot
             {
@@ -13618,6 +13628,12 @@ impl<'a> Lower<'a> {
         if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
             return biased;
         }
+        // A wrapping unsigned sum is strictly below both operands. Otherwise it
+        // is at least off, including shift == 0. UMax preserves the fallback.
+        if super::by_hash::fast_address(super::by_hash::current_hash()) {
+            let ty = self.s.t.i32;
+            return self.s.op(c, "binary.i32", Attr::ReadNone, ty, 39, &[off, biased]);
+        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }
@@ -20807,7 +20823,7 @@ mod int_image_load_tests {
                         // Even the arithmetic-only shader needs the first attempt to fail
                         // explicitly before the graphics compatibility path can lower it.
                         assert!(matches!(
-                            super::lower_with_ieee(parts, &fixed, &fixed.ieee, mesh, split),
+                            super::lower_with_ieee(parts, &fixed, &fixed.ieee, None, super::MeshSplit::None),
                             Err(crate::ShaderError::Unsupported { what: super::IEEE_WAVE, .. })
                         ));
                     }

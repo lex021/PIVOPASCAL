@@ -391,7 +391,9 @@ fn lower_budget() {
         );
         return;
     }
-    let scale = std::env::var("LARP_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
+    let mode = std::env::var("LARP_STREAM_CATEGORIES").unwrap_or_default();
+    let scale = mode.trim().eq_ignore_ascii_case("scale");
+    let balanced = mode.trim().eq_ignore_ascii_case("balanced");
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -400,7 +402,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own, scale);
+            c[1] = category_budget(c[0], asked, own, scale || (balanced && c[0] > (16 << 20)));
             if c[1] != c[0] {
                 at.write_volatile(c[1]);
             }
@@ -422,6 +424,7 @@ fn lower_budget() {
     );
 }
 
+/// The balanced profile scales large categories while protecting small map/UI pools.
 /// One of the title's category budgets (`category`) once the pool's goes
 /// from `own` to `asked` ([`lower_budget`]). By default a category keeps
 /// the title's budget, capped at the new pool budget: lowering the small

@@ -39,6 +39,7 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
+    if let Some(size) = requested_display() { return size; }
     resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
 }
 
@@ -81,4 +82,25 @@ mod tests {
         assert_eq!(resolve(None, cap, (1280, 720), [].into_iter()), (1280, 720));
         assert_eq!(resolve(Some((2560, 1440)), cap, (2560, 1440), [(3840, 2160)].into_iter()), (2560, 1440));
     }
+}
+
+/// desktop's DPI setting), if the system says it.
+fn host_display_size() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: the primary display (no name) and a mode structure of the
+    // size it says.
+    unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }
+        .as_bool()
+        .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+        .filter(|&(w, h)| w >= 640 && h >= 360)
+}
+pub(crate) fn requested_display() -> Option<Size> {
+    static MODE: std::sync::OnceLock<Option<Size>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value=std::env::var("LARP_DISPLAY_SIZE").ok()?;
+        let size=if value=="host" {host_display_size()?} else {let (w,h)=value.split_once(['x','X'])?;(w.parse().ok()?,h.parse().ok()?)};
+        if !(640..=16384).contains(&size.0)||!(360..=16384).contains(&size.1){return None;}
+        tracing::info!(?size,"Pascal display size");Some(size)
+    })
 }
