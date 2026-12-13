@@ -1,4 +1,4 @@
-![PIVOPASCAL — Adaptive rendering for Pascal GPUs](docs/visuals/pascal.svg)
+![PIVOPASCAL — Adaptive rendering for Pascal GPUs](docs/visuals/pivopascal.png)
 
 # PIVOPASCAL
 
