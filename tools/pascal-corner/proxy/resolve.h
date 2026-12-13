@@ -32,7 +32,7 @@ static void ResolveBin(List* self,ClState* s,EmuPso* e,D3D12_RECT rect,UINT grou
     LOG_N(12,"World texture/depth bins executed ms=%s ps=%s groups=%u",e->ms.c_str(),e->ps.c_str(),groups);
 }
 
-static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups){
+static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups,bool probe=false){
     auto& w=bins;
     if(!e->preRs || groups<32 || groups>2048 || s->visibilityBlocked || !w.ready || !w.offsets || !w.scatter || (groups>=512 && e->compactMaterial && s->visBound && s->visTargetsValid))return false;
     // Retain the material-ID path for dense, overlapping colour workloads.
@@ -42,6 +42,7 @@ static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups){
         if(!e->routeClass || (r.right>r.left && r.bottom>r.top &&
            UseMaterialIDs(e->routeClass,groups*384u,UINT64(r.right-r.left)*(r.bottom-r.top))))return false;
     }
+    if(probe)return true;
     constexpr auto u=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,c=D3D12_RESOURCE_STATE_COMMON;
     constexpr auto ia=D3D12_RESOURCE_STATE_INDEX_BUFFER,ind=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     D3D12_RESOURCE_BARRIER before[]={Transition(w.args,c,u),Transition(w.indices,c,u)};Barriers(self,2,before);

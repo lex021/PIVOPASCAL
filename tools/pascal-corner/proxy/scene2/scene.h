@@ -10,6 +10,35 @@ struct SceneTotals{
 static SceneTotals sceneStats;
 #include "../stage3/live.h"
 #include "../stage4/dispatch.h"
+static route::Choice SceneRoute(ClState* s,UINT n,UINT slots){
+    const auto& first=s->scene[0];
+    const bool singleID=slots==1 && !first.sig && first.groups>=512 && first.e->sceneMat;
+    const bool visibility=(slots>1 || singleID) && !s->sceneCutout;
+    unsigned fallback=visibility?route::Visibility:route::Corner;
+    if(!CostRouting() || !g_gp.on.load(std::memory_order_acquire))return {fallback,-1};
+    unsigned mask=1u|(visibility?route::bit(route::Visibility):0u);
+    bool hybrid=n<=8;
+    const auto& rect=s->ras.sc[0];
+    uint64_t key=route::mix(slots,(uint64_t(rect.right-rect.left)<<32)|UINT(rect.bottom-rect.top));
+    for(unsigned i=0;i<n;++i){
+        auto& rec=s->scene[i];auto e=rec.e;
+        // Never infer an indirect's group count from the allocation length.
+        const unsigned bucket=rec.sig?0u:1u+unsigned(rec.groups>31)+unsigned(rec.groups>127)+unsigned(rec.groups>511)+unsigned(rec.groups>2048);
+        key=route::mix(key,uintptr_t(e));
+        key=route::mix(key,(rec.limit<<8)|(rec.count?16:0)|bucket);
+        hybrid=hybrid && e->preRs && (rec.sig ?
+            PreIndirect(nullptr,s,e,rec.sig,rec.limit,rec.args,rec.off,rec.count,rec.co,true) :
+            PreCorner(nullptr,s,e,rec.groups,true));
+    }
+    if(hybrid)mask|=route::bit(route::Hybrid);
+    if(!visibility && hybrid)fallback=route::Hybrid;
+    return route::choose(key,mask,fallback);
+}
+static bool CanJoin(const ClState::SceneRecord& a,const ClState::SceneRecord& b,UINT span){
+    if(!a.sig || a.sig!=b.sig || a.count || b.count || a.args!=b.args || a.e!=b.e ||
+       b.off<a.off || b.off-a.off!=UINT64(span)*16 || a.roots.size()!=b.roots.size())return false;
+    return std::equal(a.roots.begin(),a.roots.end(),b.roots.begin(),RootArgEq);
+}
 static void FlushScene(List* l,ClState* s){
     List* self=l; const UINT n=s->nscene;
     if(!n)return;
@@ -33,7 +62,43 @@ static void FlushScene(List* l,ClState* s){
         auto barrier=UavBarrier(nullptr);Barriers(l,1,&barrier);
     }
     const std::vector<RootArg>* prev=&s->gfx.args;
-    if(slots==1){
+    const auto choice=SceneRoute(s,n,slots);
+    const bool learning=CostRouting() && g_gp.on.load(std::memory_order_acquire);
+    const UINT sample=choice.sample<0?~0u:GpBegin(l,s,choice.sample,kRouteSample,true);
+    bool valid=true;
+    if((learning || s->sceneCutout) && choice.path!=route::Visibility){
+        // Original draw order and count buffers. No intermediate ID surface
+        // or material replay. Only adjacent uncounted, identical state can join.
+        ID3D12PipelineState* current=nullptr;
+        auto gp=GpBegin(l,s,s->scene[0].label,kGpMesh,true);
+        UINT joined=0;
+        for(UINT i=0;i<n;){
+            auto& rec=s->scene[i];auto e=rec.e;
+            s->label=rec.label;
+            ApplyGfxArgs(l,rec.roots,prev);
+            if(current!=e->corner){SetPso(l,e->corner);current=e->corner;}
+            bool done=false;
+            if(choice.path==route::Hybrid){
+                s->gfx.args.swap(rec.roots);
+                done=rec.sig?PreIndirect(l,s,e,rec.sig,rec.limit,rec.args,rec.off,rec.count,rec.co):PreCorner(l,s,e,rec.groups);
+                s->gfx.args.swap(rec.roots);
+                if(!done)valid=false;
+            }
+            UINT j=i+1;
+            if(!done){
+                UINT span=rec.limit;
+                if(choice.path==route::Corner && rec.sig && !rec.count && !s->sceneCutout){
+                    while(j<n && CanJoin(rec,s->scene[j],span)){span+=s->scene[j++].limit;++joined;}
+                }
+                if(rec.sig)ei(l,rec.sig,span,rec.args,rec.off,rec.count,rec.co);
+                else draw(l,e->cornerVerts,rec.groups,0,0);
+            }
+            prev=&rec.roots;
+            i=j;
+        }
+        GpEnd(l,gp);
+        if(joined)LOG_N(8,"Corner: joined %u adjacent indirect ranges",joined);
+    }else if(slots==1 && !learning){
         // No second compatible draw. Preserve existing pre-Corner, Hi-Z,
         // binning and adaptive routing, without allocating a second ID pass.
         auto& r=s->scene[0];
@@ -144,6 +209,10 @@ static void FlushScene(List* l,ClState* s){
         sceneStats.counted.fetch_add(counted,std::memory_order_relaxed);
         if(!(num&(num-1)) || !(num%8192))Log("Scene visibility packets=%llu maxRecords=%llu ranges=%llu indirectSlots=%llu countedRanges=%llu single=%llu clears=%llu lastRanges=%u",num,draws,sceneStats.ranges.load(),sceneStats.indirect.load(),sceneStats.counted.load(),sceneStats.single.load(),num,n);
     }
+    if(sample!=~0u){
+        if(!valid)g_gp.rec[sample/2].label=-1;
+        GpEnd(l,sample);
+    }
     ApplyGfxArgs(l,s->gfx.args,prev);
     if(old)SetPso(l,old);
     if(topology && s->topo!=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
@@ -153,9 +222,11 @@ static void FlushScene(List* l,ClState* s){
 }
 static bool QueueScene(List* l,ClState* s,EmuPso* e,UINT groups,ID3D12CommandSignature* sig,
                        UINT limit,ID3D12Resource* args,UINT64 off,ID3D12Resource* count,UINT64 co){
+    const bool cutout=!e->sceneMat && e->cutoutBatch && e->routeClass!=4 && e->preRs &&
+        SceneEnabled() && CostRouting() && s->visTargetCount==3 && limit==1;
     if(t_inEmu || s->npend || s->visibilityBlocked || !s->visTargetsValid || !s->visBound ||
-       !s->visDS || !s->visRT || s->visTargetCount!=e->sceneTargets || s->gfx.rs!=e->rs ||
-       !e->sceneId || !e->sceneMat || e->sceneOff<0 || e->cornerVerts!=384 ||
+       !s->visDS || !s->visRT || (!cutout && s->visTargetCount!=e->sceneTargets) || s->gfx.rs!=e->rs ||
+       (!cutout && (!e->sceneId || !e->sceneMat || e->sceneOff<0)) || e->cornerVerts!=384 ||
        s->ras.nvp!=1 || s->ras.nsc!=1 || !limit || limit>sceneLimit ||
        (!sig && (!groups || groups>65535 || limit!=1)) || l->GetType()!=D3D12_COMMAND_LIST_TYPE_DIRECT)return false;
     const auto& vp=s->ras.vp[0];const auto& r=s->ras.sc[0];
@@ -181,10 +252,11 @@ static bool QueueScene(List* l,ClState* s,EmuPso* e,UINT groups,ID3D12CommandSig
     }
     if(s->nscene){
         auto first=s->scene[0].e;
-        if(s->sceneSlots+limit>sceneLimit || first->sceneMask!=e->sceneMask ||
+        if(s->sceneCutout!=cutout || (cutout && first!=e) || s->sceneSlots+limit>sceneLimit || first->sceneMask!=e->sceneMask ||
            first->sceneReverse!=e->sceneReverse || first->rs!=e->rs)FlushScene(l,s);
     }
     {
+        s->sceneCutout=cutout;
         if(s->nscene==s->scene.size())s->scene.emplace_back();
         auto& rec=s->scene[s->nscene++];
         rec.e=e;rec.label=s->label;rec.roots=s->gfx.args;rec.groups=groups;

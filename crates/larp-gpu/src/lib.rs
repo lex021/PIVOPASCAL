@@ -30,6 +30,8 @@ mod pix;
 pub use pix::load as load_pix_capture;
 mod made;
 mod heaps;
+mod cullfirst;
+mod refill;
 mod sparse;
 pub mod cardmem;
 mod hostmem;

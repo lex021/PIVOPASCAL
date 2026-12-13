@@ -339,7 +339,7 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1043,6 +1043,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|s| s.cull) && p.made.get().is_none() {
+            static WAITS: AtomicU64 = AtomicU64::new(0);
+            let n = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(frame, waits=n, "Cull First: waiting for depth or visibility pipeline");
+            }
+        }
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
@@ -1072,7 +1079,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // `dropped_frame` if `p.made` is still empty.
                 }
                 BudgetedWait::DefaultPath => {
-                    if waits_for_all() {
+                    if p.shaders.iter().any(|s| s.cull) || waits_for_all() {
                         wait_for(p, frame);
                     } else {
                         wait(p, frame);
@@ -3859,12 +3866,25 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: crate::cullfirst::in_chain(name),
             ambient: None,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             mesh: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn protected_depth_and_meshlet_pipelines_are_lasting() {
+        for (stage, name) in [("pixel", "PS_DownsampleMinDepth"), ("compute", "CS_BatchCullMeshlets_Prev")] {
+            let p = Pending::new(vec![shader(stage, name)], None);
+            assert!(p.shaders[0].cull);
+            assert!(p.lasting());
+            assert!(matches!(budgeted_wait(p.lasting(), false, 1, 1, Some(Duration::from_millis(1)), false), BudgetedWait::DefaultPath));
+        }
+        let other = Pending::new(vec![shader("pixel", "PS_Ordinary")], None);
+        assert!(!other.lasting());
     }
 
     /// What worker `worker` pops, by its shaders' names.

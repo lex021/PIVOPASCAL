@@ -25,6 +25,8 @@ if (!(Test-Path -LiteralPath "$bin\meshemu\tools\meshemu-conv.exe")){
  Write-Warning 'No meshemu-conv.exe. Missing conversions may leave objects invisible.'
 }
 $envMap=@{
+ LARP_CULL_FIRST='1';LARP_BOUNDED_REFILL='1';LARP_COLD_SKIP='1';LARP_OPT_VIEW_MIRROR='1'
+ LARP_VISIBILITY_ADAPTIVE='1';LARP_ROUTE_COST='1'
  LARP_NOMESH085_LIGHT='1';LARP_AMBIENT='0.72';LARP_AMBIENT_ASIDE='1';LARP_AMBIENT_ONCE='0'
  LARP_AMBIENT_SPECULAR='0.75,0.0';LARP_AMBIENT_SPECULAR_BOUND='1';LARP_AMBIENT_AIR='1'
  LARP_HOME=$bin;LARP_GAME_DIR=(Split-Path -Parent $game)
@@ -41,7 +43,7 @@ $envMap=@{
  LARP_PRECORNER='1';LARP_PRECORNER_INDIRECT='3';LARP_VISIBILITY_BUFFER='1'
  LARP_VISIBILITY_MIN_INDICES='65536';LARP_SCENE_VISIBILITY='1';LARP_CUTOUT_BATCH='1'
  LARP_VISIBILITY_WORLD='1';LARP_COMPUTE_MATERIAL='16';LARP_MESHLET_FILTER='8'
- LARP_LOG='warn,larp_gpu::ambient=info,larp_gpu::host=info,larp_gpu::meshemu=info,larp_gpu::fsr=info,larp_gpu::dlss=info,larp_gpu::pipeline::make=info,larp_gpu::shader_replace=info'
+ LARP_LOG='warn,larp_gpu::ambient=info,larp_gpu::host=info,larp_gpu::perf_flags=info,larp_gpu::meshemu=info,larp_gpu::fsr=info,larp_gpu::dlss=info,larp_gpu::pipeline::make=info,larp_gpu::shader_replace=info'
 }
 if(Test-Path -LiteralPath "$bin\fsr\amd_fidelityfx_loader_dx12.dll"){ $envMap.LARP_FSR_PATH="$bin\fsr" }
 if(Test-Path -LiteralPath $ShaderPack -PathType Container){

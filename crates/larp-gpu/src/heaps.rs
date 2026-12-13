@@ -255,6 +255,10 @@ enum HeapRequest<T> {
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        self.existing(len).or_else(|| self.creation.begin(now).map(HeapRequest::Grow))
+    }
+
+    fn existing(&mut self, len: u64) -> Option<HeapRequest<T>> {
         let fullest = self
             .heaps
             .iter()
@@ -272,7 +276,7 @@ impl<T: Clone> Pool<T> {
             h.free.take(at, n, len);
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
-        self.creation.begin(now).map(HeapRequest::Grow)
+        None
     }
 }
 
@@ -306,6 +310,21 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    static UPLOAD: crate::refill::Refill = crate::refill::Refill::new();
+    static COORDINATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if kind == Kind::Upload && crate::perf_flags::env_bool(&COORDINATE, "LARP_BOUNDED_REFILL", "coordinated upload growth") {
+        return UPLOAD.get_or_grow(Duration::from_secs(2), || {
+            match pools()[kind as usize].existing(len)? {
+                HeapRequest::Existing(heap, number, at) => Some(Some((heap, number, at))),
+                HeapRequest::Grow(_) => unreachable!(),
+            }
+        }, || take_or_create(device, kind, len));
+    }
+    take_or_create(device, kind, len)
+}
+
+#[track_caller]
+fn take_or_create(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let attempt = match pools()[kind as usize].request(len, Instant::now)? {
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,

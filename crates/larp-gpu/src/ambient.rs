@@ -755,7 +755,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-// 8 x 8 points a group (PY = 90: the last row of groups is partly past the
+// 16 x 8 points a group (PY = 90: the last row of groups is partly past the
 // points, those threads only help load). The cells come through the group's
 // memory TILE at a time and each point sums them in the same order as one
 // thread reading the buffer would: 16-thread groups that each read all 2304
@@ -765,7 +765,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(16, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -777,7 +777,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     [loop]
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
-        for (uint k = li; k < TILE; k += 64) {
+        for (uint k = li; k < TILE; k += 128) {
             tile_at[k] = cells[CELLS + 1 + base + k];
             tile_light[k] = cells[base + k].rgb;
         }
@@ -792,10 +792,11 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
             float3 dir = d / sqrt(dd + 0.25 * r2);
             whole += w;
             toward += w * dir;
-            light += w * L;
-            red += w * L.r * dir;
-            green += w * L.g * dir;
-            blue += w * L.b * dir;
+            float3 weighted = w * L;
+            light += weighted;
+            red += weighted.r * dir;
+            green += weighted.g * dir;
+            blue += weighted.b * dir;
         }
     }
     if (!inside) return;
@@ -815,27 +816,33 @@ RWTexture3D<float3> scattered : register(u0);
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is).
 [RootSignature(RS)]
-[numthreads(8, 8, 2)]
+[numthreads(8, 8, 1)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
+    at.z *= 2;
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-#ifdef NOMESH085
+    float seen_luma = dot(seen_there, LUMA);
     float4 room = cells[CELLS];
+    float room_luma = dot(room.rgb, LUMA);
+#ifdef NOMESH085
     if (room.a == 0.0) return;
-    float seen_luma = max(dot(seen_there, LUMA), 0.0);
-    float room_luma = min(max(dot(room.rgb, LUMA), 0.0), seen_luma);
-    float cap = air * lerp(room_luma, seen_luma, far);
-#else
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    seen_luma = max(seen_luma, 0.0);
+    room_luma = min(max(room_luma, 0.0), seen_luma);
 #endif
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    // Adjacent slices use the same probe, only the distance factor changes.
+    [unroll] for (uint layer = 0; layer < 2; ++layer) {
+        uint3 dst = uint3(at.xy, at.z + layer);
+        if (dst.z < d) {
+            float cap = air * lerp(room_luma, seen_luma, float(dst.z) / float(d));
+            float3 c = scattered[dst];
+            float has = dot(c, LUMA);
+            if (has > cap) scattered[dst] = c * (cap / has);
+        }
+    }
 }
 #endif
 
@@ -888,6 +895,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, ROOM_SHARE) * level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    // The usual Pascal preset blends zero history. Avoid a typed UAV read.
+    [branch] if (constant == 0.0) { reflected[at.xy] = found; return; }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -919,6 +928,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     found *= level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    // The usual Pascal preset blends zero history. Avoid a typed UAV read.
+    [branch] if (constant == 0.0) { reflected[at.xy] = found; return; }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -1676,7 +1687,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, 10, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
@@ -1690,7 +1701,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, 10, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1702,7 +1713,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 
 #[test]
 fn pascal_contact_programs_compile() {
-    for (part, entry) in [("RAISE", s!("raise")), ("BOUND", s!("bound_light")), ("REFLECT", s!("reflect_light"))] {
+    for (part, entry) in [("GATHER", s!("gather")), ("AIR", s!("clear_air")), ("RAISE", s!("raise")), ("BOUND", s!("bound_light")), ("REFLECT", s!("reflect_light"))] {
+        assert!(crate::host::compile(&format!("#define NOMESH085 1\n#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).is_ok(), "{part}");
         assert!(crate::host::compile(&format!("#define PASCAL_CONTACT 1\n#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).is_ok(), "{part}");
     }
 }

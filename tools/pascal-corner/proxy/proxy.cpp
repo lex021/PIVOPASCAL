@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <condition_variable>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
@@ -572,6 +573,7 @@ static ID3D12Device* g_emu_dev();
 // The app always gets a null pipeline (placeholder VS, no PS) for a mesh PSO; the emulation uses its own
 // cs/gfx pipelines, built as soon as converted shaders exist in the cache (possibly long after creation).
 #include "adaptive.h"
+#include "route.h"
 static bool SceneEnabled(){
     static const bool enabled=[](){char flag[8]={};
         bool on=GetEnvironmentVariableA("LARP_SCENE_VISIBILITY",flag,sizeof(flag))==1 && flag[0]=='1';
@@ -1784,11 +1786,17 @@ static std::mutex g_buildMu;
 static std::condition_variable g_buildCv;
 static std::deque<std::pair<EmuPso*, bool>> g_buildQueue;  // (pipeline, corner)
 
+// Only a tagged DRAW with preconverted arguments needs the actual Corner PSO.
+// Never send this argument format through the mesh fallback. Bound stalls even
+// when the background converter is missing files or the driver is blocked.
+static std::mutex g_cornerDoneMu;
+static std::condition_variable g_cornerDone;
 static bool LateCorner(EmuPso* e) {
     bool ok = false;
     if (ID3D12Device2* d2 = g_cornerDev.load(std::memory_order_relaxed)) ok = BuildCorner(e, d2);
     if (ok) g_lateCorner.fetch_add(1, std::memory_order_relaxed);
-    e->cornerBuilding = false;
+    { std::lock_guard<std::mutex> lk(g_cornerDoneMu); e->cornerBuilding = false; }
+    g_cornerDone.notify_all();
     return ok;
 }
 
@@ -2240,6 +2248,30 @@ static std::shared_mutex g_sigMu;
 static std::unordered_map<ID3D12CommandSignature*, UINT> g_meshSigs;
 
 static constexpr GUID preDrawTag={0xd3736fb1,0xc111,0x481f,{0x84,0x26,0x01,0x39,0x44,0x92,0xb0,0xba}};
+static bool AwaitIndirectCorner(EmuPso* e, ID3D12CommandSignature* sig) {
+    if (e->cornerReady.load(std::memory_order_acquire)) return true;
+    if (!sig || !e->cornerBuilding.load(std::memory_order_acquire)) return false;
+    static const bool enabled=[](){
+        char flag[8]={};
+        DWORD n=GetEnvironmentVariableA("LARP_CULL_FIRST",flag,sizeof(flag));
+        return n==0 || (n<sizeof(flag) && strcmp(flag,"0") && _stricmp(flag,"off"));
+    }();
+    if (!enabled) return false;
+    UINT stride=0, size=sizeof(stride);
+    if (FAILED(sig->GetPrivateData(preDrawTag,&size,&stride)) || size!=sizeof(stride) || stride!=16) return false;
+    static std::atomic<ULONGLONG> nextWait{0};
+    auto next=nextWait.load(std::memory_order_relaxed);
+    const auto now=GetTickCount64();
+    if (now<next || !nextWait.compare_exchange_strong(next,now+64)) return e->cornerReady.load(std::memory_order_acquire);
+    std::unique_lock<std::mutex> lock(g_cornerDoneMu);
+    g_cornerDone.wait_for(lock,std::chrono::milliseconds(8),[&]{
+        return e->cornerReady.load(std::memory_order_acquire) || !e->cornerBuilding.load(std::memory_order_acquire);
+    });
+    lock.unlock();
+    const bool ready=e->cornerReady.load(std::memory_order_acquire);
+    LOG_N(16,"Cull First: indirect Corner retry ms=%s ps=%s ready=%d",e->ms.c_str(),e->ps.c_str(),int(ready));
+    return ready;
+}
 static HRESULT STDMETHODCALLTYPE Hk_CreateCommandSignature(ID3D12Device* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                            ID3D12RootSignature* rs, REFIID riid, void** out) {
     auto orig = ORIG(t_devCreateCommandSignature, self, decltype(&Hk_CreateCommandSignature));
@@ -2389,7 +2421,7 @@ struct ClState {
         EmuPso* e; ID3D12CommandSignature* sig; ID3D12Resource *args,*count;
         UINT64 off,co; UINT groups,slot,limit; int label; std::vector<RootArg> roots;
     };
-    std::vector<SceneRecord> scene; UINT nscene=0,sceneSlots=0;
+    std::vector<SceneRecord> scene; UINT nscene=0,sceneSlots=0; bool sceneCutout=false;
     // The corner pipeline bound in place of pso (null: pso itself is). Nothing but a mesh draw reads the
     // pipeline while pso is a mesh pipeline, so it stays until the next pipeline call.
     ID3D12PipelineState* cornerBound = nullptr;
@@ -2940,8 +2972,16 @@ static void SampleDrawSize(List* self, EmuPso* e) {
 // work), and logs the most expensive pipelines, what they ran at, and the viewport sizes the game sets.
 // Each timed call waits for the work before it, so the numbers are serialized costs: good for ranking.
 
-constexpr UINT kGpN = 1u << 21;         // timestamps in the ring (a multiple of kGpBlock)
-constexpr UINT kGpBlock = 256;          // timestamps a command list takes at a time
+static bool CostRouting(){
+    static const bool enabled=[](){
+        char flag[8]={};
+        return AdaptiveVisibility() && (GetEnvironmentVariableA("LARP_ROUTE_COST",flag,8)!=1 || flag[0]!='0');
+    }();
+    return enabled;
+}
+static constexpr uint8_t kRouteSample=254;
+static const UINT kGpN = 1u << 21;         // timestamps in the ring (a multiple of kGpBlock)
+static UINT kGpBlock = 256;          // timestamps a command list takes at a time
 constexpr UINT kGpMaxLabels = 1u << 17; // labels with per-label details
 enum GpKind : uint8_t { kGpDraw, kGpDispatch, kGpIndirect, kGpCopy, kGpMesh, kGpKinds };
 enum Phase : uint8_t { GateTime=kGpKinds, FilterTime, PrefixTime, ScatterTime, IndexedTime, FallbackTime, IdTime, BinTime, MaterialTime, ShadowTime, SingleTime, MatCapture, MatCompute, MatReplay, MeshletTime, PhaseEnd };
@@ -3006,6 +3046,21 @@ static void GpReport(UINT64 upto, UINT64 cur, double wall) {
         double us = (double)(t1 - t0) / g_gp.ticksPerUs;
         if (us > 2e6) continue;
         GpRec r = g_gp.rec[sl / 2];
+        if(r.kind==kRouteSample) {
+            if(r.label>=0 && unsigned(r.label)<route::capacity*4){
+                auto& model=route::table[r.label/4];
+                static UINT64 samples[3]={};
+                const unsigned path=r.label%4;
+                if(path>=3)continue;
+                auto seen=++samples[path];
+                if(!(seen&(seen-1)))Log("GPU route samples Corner=%llu Hybrid=%llu Visibility=%llu",samples[0],samples[1],samples[2]);
+                if(model.update(path,us)){
+                    LOG_N(128,"cost route slot=%d winner=%u Corner=%.2fus Hybrid=%.2fus Visibility=%.2fus",
+                        r.label/4,model.winner.load(),model.us[0],model.us[1],model.us[2]);
+                }
+            }
+            continue;
+        }
         if(r.kind>=kGpKinds){
             if(r.kind<PhaseEnd){auto& pair=stagePairs[r.kind][r.label]; pair.first+=us;pair.second++;sub[r.kind]+=us;calls[r.kind]++;peak[r.kind]=std::max(peak[r.kind],us);}
             continue; // Children overlap the outer mesh timestamps.
@@ -3107,7 +3162,8 @@ static void GpThread() {
 
 static void GpInit(List* list) {
     std::call_once(g_gp.once, [list] {
-        if (!g_gpWanted.load()) return;
+        if (!g_gpWanted.load() && !CostRouting()) return;
+        if(!g_gpWanted.load()) kGpBlock=16;
         ID3D12Device* d = nullptr;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&d)))) return;
         UINT64 freq = 0;
@@ -3135,6 +3191,7 @@ static void GpInit(List* list) {
                 g_gp.lblCopyRes = LabelIndex("copy resource");
                 g_gp.lblBatch = LabelIndex("mesh batch draws");
             }
+            Log("GPU route cost sampling=%d full profiling=%d",int(CostRouting()),int(g_gpWanted.load()));
             g_gp.on = true;
             std::thread(GpThread).detach();
             Log("gpuprof: enabled (timestamp frequency %llu Hz, %u timestamps)", (unsigned long long)freq, kGpN);
@@ -3156,7 +3213,8 @@ static void GpFlush(List* self, ClState* s) {
 }
 
 static UINT GpBegin(List* self, ClState* s, int label, uint8_t kind, bool force = false) {
-    if (!g_gp.on.load(std::memory_order_relaxed) || (t_inEmu && !force)) return ~0u;
+    if (!g_gp.on.load(std::memory_order_relaxed) || (t_inEmu && !force) ||
+        (kind!=kRouteSample && !g_gpWanted.load(std::memory_order_relaxed))) return ~0u;
     D3D12_COMMAND_LIST_TYPE t = self->GetType();
     if (t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE) return ~0u;
     if (!s->gpHave || s->gpUsed + 2 > kGpBlock) {
@@ -3185,12 +3243,12 @@ struct PhaseTimer{
 };
 
     static inline void GpNoteDraw(ClState* s) {
-    if (g_gp.on.load(std::memory_order_relaxed) && s->label >= 0 && (UINT)s->label < kGpMaxLabels && s->vpW)
+    if (g_gpWanted.load(std::memory_order_relaxed) && g_gp.on.load(std::memory_order_relaxed) && s->label >= 0 && (UINT)s->label < kGpMaxLabels && s->vpW)
         g_gp.vpOf[s->label].store(s->vpW | (uint64_t)s->vpH << 16, std::memory_order_relaxed);
 }
 
 static inline void GpNoteDispatch(ClState* s, UINT x, UINT y, UINT z) {
-    if (g_gp.on.load(std::memory_order_relaxed) && s->label >= 0 && (UINT)s->label < kGpMaxLabels)
+    if (g_gpWanted.load(std::memory_order_relaxed) && g_gp.on.load(std::memory_order_relaxed) && s->label >= 0 && (UINT)s->label < kGpMaxLabels)
         g_gp.dimOf[s->label].store((x & 0xffff) | (uint64_t)(y & 0xffff) << 16 | (uint64_t)(z & 0xffff) << 32,
                                    std::memory_order_relaxed);
 }
@@ -3384,7 +3442,7 @@ static void STDMETHODCALLTYPE Hk_ClRSSetViewports(List* self, UINT n, const D3D1
         ClState* s = Cl(self);
         s->vpW = (UINT)v[0].Width;
         s->vpH = (UINT)v[0].Height;
-        if (g_gp.on.load(std::memory_order_relaxed) && g_gp.vpMu.try_lock()) {
+        if (g_gpWanted.load(std::memory_order_relaxed) && g_gp.on.load(std::memory_order_relaxed) && g_gp.vpMu.try_lock()) {
             g_gp.vp[((UINT64)s->vpW << 32) | s->vpH]++;
             g_gp.vpMu.unlock();
         }
@@ -3598,6 +3656,28 @@ template<class Draw> static void VisibilityDraw(List* l,ClState* s,EmuPso* e,
 }
 
 #include "scene2/scene.h"
+// Draws outside a scene packet (including vegetation shadows) can still
+// choose the indexed compute+VS path. The probe never records commands.
+template<class Pre,class Draw>
+static void RouteStandalone(List* l,ClState* s,EmuPso* e,UINT workload,UINT bucket,Pre pre,Draw draw){
+    if(!CostRouting() || !g_gp.on.load(std::memory_order_acquire) || !e->preRs || s->visibilityBlocked){
+        if(!pre(false))VisibilityDraw(l,s,e,s->ras,workload,draw,true);
+        return;
+    }
+    const bool indexed=pre(true);
+    const bool ids=e->cornerId && e->cornerMaterial && e->routeClass!=4 && workload!=~0u &&
+        workload>=65536 && s->visBound && s->visTargetsValid && !s->visibilityBlocked &&
+        s->visTargetCount!=0 && s->ras.nvp==1 && s->ras.nsc==1;
+    if(!indexed && !ids){VisibilityDraw(l,s,e,s->ras,workload,draw,true);return;}
+    uint64_t key=route::mix(uintptr_t(e),bucket);
+    key=route::mix(key,(uint64_t(s->vpW)<<32)|s->vpH);
+    unsigned mask=1u|(indexed?2u:0u)|(ids?4u:0u);
+    auto pick=route::choose(key,mask,indexed?route::Hybrid:route::Visibility);
+    const UINT stamp=pick.sample<0?~0u:GpBegin(l,s,pick.sample,kRouteSample,true);
+    if(pick.path==route::Visibility)VisibilityDraw(l,s,e,s->ras,workload,draw,true);
+    else if(pick.path==route::Corner || !pre(false))draw();
+    GpEnd(l,stamp);
+}
 static void FlushBatch(List* self, ClState* s) {
     if (!s->npend) return;
     bool prev = t_inEmu;
@@ -3786,7 +3866,7 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
         CornerReady(e)) {
         // One step: three vertices a primitive slot, one instance a group (the game's dispatches are x only).
         if (!x) return;
-        if(e->sceneMat && QueueScene(self,s,e,x,nullptr,1,nullptr,0,nullptr,0)){
+        if((e->sceneMat || e->cutoutBatch) && QueueScene(self,s,e,x,nullptr,1,nullptr,0,nullptr,0)){
             CornerCount(g_cornerDirect);ClsCount(e,0);return;
         }
         FlushIfPending(self, 59);
@@ -3803,9 +3883,11 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
             D3D12_RESOURCE_BARRIER wait = UavBarrier(nullptr);
             Barriers(self, 1, &wait);
         }
-        if(!PreCorner(self,s,e,x)) VisibilityDraw(self,s,e,s->ras,x>0xffffff||x>UINT_MAX/e->cornerVerts?0:x*e->cornerVerts,[&](){
+        RouteStandalone(self,s,e,x>0xffffff||x>UINT_MAX/e->cornerVerts?0:x*e->cornerVerts,
+            1u+UINT(x>=32)+UINT(x>=128)+UINT(x>=512)+UINT(x>=2048),
+            [&](bool probe){return PreCorner(self,s,e,x,probe);},[&](){
             ((DrawFn)ClVt(self, kClDrawInstanced))(self, e->cornerVerts, x, 0, 0);
-        },true);
+        });
         t_inEmu = false;
         GpEnd(self, gp);
         return;
@@ -3939,7 +4021,7 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
     if(mesh && !LiveTag(sig,meshSigTag,stride)){mesh=false; ++staleSig;}
     if(!mesh && !t_inEmu && sig && args && maxCount && maxCount<=64 && SceneEnabled() && g_corner.load(std::memory_order_relaxed)){
         auto s=Cl(self);auto e=CurEmu(s);
-        if(e && !s->skip && !s->depthOnly && CornerReady(e) && e->sceneMat && QueueScene(self,s,e,0,sig,maxCount,args,argsOff,count,countOff)){
+        if(e && !s->skip && !s->depthOnly && CornerReady(e) && (e->sceneMat || e->cutoutBatch) && QueueScene(self,s,e,0,sig,maxCount,args,argsOff,count,countOff)){
             CornerCount(g_cornerIndirect);ClsCount(e,1);return;
         }
     }
@@ -3954,7 +4036,7 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
             if (EmuPso* e = CurEmu(s)) {
                 // A draw signature with a mesh pipeline bound is the emulator's corner draw (Meshemu_Corner): its
                 // records are {vertices, groups, 0, 0}. Nothing else draws with a mesh pipeline.
-                bool ready=CornerReady(e);
+                bool ready=CornerReady(e) || AwaitIndirectCorner(e,sig);
                 if(!ready)++notReady;
                 if (!ready || !CornerBind(self, s, e)) {
                     g_cornerSkipped.fetch_add(1, std::memory_order_relaxed);
@@ -3970,9 +4052,10 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
                 }
                 UINT g = GpBegin(self, s, s->label, kGpMesh);
                 bool was=t_inEmu;t_inEmu=true;
-                if(!PreIndirect(self,s,e,sig,maxCount,args,argsOff,count,countOff)) VisibilityDraw(self,s,e,s->ras,maxCount==1?~0u:0,[&](){
+                RouteStandalone(self,s,e,maxCount==1?~0u:0,128u+2*maxCount+UINT(count!=nullptr),
+                    [&](bool probe){return PreIndirect(self,s,e,sig,maxCount,args,argsOff,count,countOff,probe);},[&](){
                     orig(self, sig, maxCount, args, argsOff, count, countOff);
-                },true);
+                });
                 t_inEmu=was;
                 GpEnd(self, g);
                 return;

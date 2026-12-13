@@ -1,5 +1,5 @@
 static bool PreIndirect(List*self,ClState*s,EmuPso*e,ID3D12CommandSignature*sig,UINT limit,
- ID3D12Resource*args,UINT64 off,ID3D12Resource*count,UINT64 co){
+ ID3D12Resource*args,UINT64 off,ID3D12Resource*count,UINT64 co,bool probe=false){
     auto&w=bins;
     if(!e->mapCS||!e->preRs||!w.indirect||!limit||limit>64||s->visibilityBlocked||!args)return false;
     static const int mode=[](){char f[8]={};return GetEnvironmentVariableA("LARP_PRECORNER_INDIRECT",f,sizeof(f))==1?f[0]-'0':1;}();
@@ -14,6 +14,7 @@ static bool PreIndirect(List*self,ClState*s,EmuPso*e,ID3D12CommandSignature*sig,
           && !(offset&3)&&offset<=d.Width&&bytes<=d.Width-offset&&r->GetGPUVirtualAddress();
     };
     if(!readable(args,off,16*limit)||(count&&!readable(count,co,4)))return false;
+    if(probe)return true;
     // Match the preceding Corner UAV ordering, without mixing enhanced global
     // barriers with the legacy scratch transitions on this command list.
     auto order=UavBarrier(nullptr);

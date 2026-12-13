@@ -1,27 +1,82 @@
-# PIVOPASCAL · GTX 10 series
+![PIVOPASCAL — Adaptive rendering for Pascal GPUs](docs/visuals/pascal.svg)
 
-Experimental Windows x64 fork of [LarpCity](https://github.com/larpcity/larp) for Pascal GPUs without hardware mesh shaders. The reference card is a **GeForce GTX 1070 Ti 8 GB**. This branch builds `larp.exe` and a matching D3D12 proxy.
+# PIVOPASCAL
 
-[Quick start](#quick-start) · [Results](#results) · [Corner diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
+A Windows x64 fork of [LarpCity](https://github.com/larpcity/larp) for GeForce GTX 10 series cards without hardware mesh shaders. The reference system uses a **GTX 1070 Ti 8 GB**. Other cards remain unverified.
+
+[Windows download](#windows-download) · [Adaptive rendering](#adaptive-rendering) · [Performance](#results) · [Diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
+
+| Choose a version | What you get |
+|---|---|
+| **[Beta 1 · Windows ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip)** | Packaged runtime and interactive launcher. The easiest way to try the project. |
+| **[Adaptive · source](#quick-start)** | The current experimental branch adds GPU timing, automatic route selection, Cull First and updated lighting. These changes are not in the Beta 1 ZIP. |
 
 ## Windows download
 
-[Download PIVOPASCAL v0.1.0-beta.1 for Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip) · [Release notes](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.1.0-beta.1)
+[Download Beta 1 for Windows x64 · 103.5 MiB](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip) · [Release notes and SHA-256](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.1.0-beta.1)
 
-1. Extract the complete Windows ZIP to a writable folder on an SSD.
-2. Double-click **Run Game Pascal.cmd** in the extracted folder.
+1. Extract the entire Windows ZIP to a writable folder on an SSD.
+2. Double-click **Run Game Pascal.cmd**.
 3. Paste your game folder or the full path to `game_scarlett_master.exe` and press Enter.
 
-The first run builds local shader and pipeline caches. Keep the folder for future runs. The release includes the runtime and replacement shaders. It requires your own compatible game files. Visibility coverage can differ until local conversions are available.
+Supply your own compatible game files. The first run builds local shader and pipeline caches. Keep the extracted folder for subsequent runs. Press **F10** for settings.
 
-**Building from the source ZIP.** You need your own game files, a compatible Windows runtime and a Pascal conversion setup. The GitHub source ZIP contains no ready-to-play installation, proprietary SDK binaries, saves, generated game shaders or driver caches.
+## Adaptive rendering
+
+The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It groups similar workloads, tries compatible routes and switches only when the measured difference clears a margin. The renderer can choose a different winner for another shader pair, viewport or batch size.
+
+| Route | Work performed |
+|---|---|
+| **Corner** | Draws the converted geometry directly. Adjacent indirect draws with matching state and no count buffer can share one call. |
+| **Hybrid** | Uses compute to prepare indices, then draws through a vertex shader. Counted commands keep their GPU count buffers. |
+| **Visibility** | Writes visible IDs and depth before resolving materials. Compatible draws can share an ID surface and a single clear. |
+
+![Estimated GPU cost for one workload on GTX 1070 Ti. Corner 58.37 µs, Hybrid 200.13 µs, Visibility 113.32 µs.](docs/visuals/routes.svg)
+
+The chart shows one routing decision from the December 13 session. Slot 6392 is a temporary workload identifier. Those timings cover a packet of GPU commands and cannot be converted to game FPS.
+
+## Results
+
+**Adaptive · GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Windows x64 · Series S**
+
+FSR 3.1.6 started with a maximum render size of **960×544** and a maximum output size of **1920×1080**. Frame generation was off. The figures below describe upscaled rendering.
+
+| Average draws per frame | Reports | Median FPS | Median frame time | P95 of report averages |
+|---|---:|---:|---:|---:|
+| 6,000–7,999 | 49 | 17.1 | 58.5 ms | 64.9 ms |
+| 8,000–9,999 | 51 | 15.2 | 65.6 ms | 72.9 ms |
+| 10,000 and up | 19 | 15.6 | 64.0 ms | 90.3 ms |
+
+These 119 reports cover intervals with at least 6,000 draws per frame in one session on December 13, 2026 through 16:53:02 UTC. Each report averages roughly five seconds. P95 describes variation between reports. Draw count alone cannot describe scene complexity. A matched comparison with Beta 1 is still pending.
+
+## What changed
+
+- **Geometry.** Cull First protects recognized depth and meshlet pipelines against intentional skips and waits for compilation. The proxy also gives an in-progress Corner build a bounded retry for compatible indirect draws.
+- **Lighting.** Gather shares cell data across 16×8 threads. The air pass reuses lighting for two adjacent slices. Reflections skip the previous image read when its blend weight is zero.
+- **Memory.** Cold Skip checks clean 2 MiB regions. Bounded Refill coordinates upload heap growth. The default streaming budget is 3,977 MiB. Use `-StreamBudget 3000` for a smaller pool.
+- **Compatibility.** The loader ignores known retired replacements. Direct CPU writes into GPU-local memory were unavailable on the reference system. Async compute and full profiling stay off.
+
+## Corner diagnostics
+
+Look under `logs\` in the data root for the newest console log. The proxy writes `meshemu\meshemu.log` beside the executable.
+
+| Log entry | How to read it |
+|---|---|
+| `GPU route cost sampling=1` | Selective GPU timing is enabled. Full profiling can stay off. |
+| `GPU route samples` | Completed samples for each route. These are not draw counts. |
+| `cost route` | A winner changed. 0 means Corner, 1 means Hybrid and 2 means Visibility. An unsampled route can show 0.00 µs. |
+| `stalePSO` / `staleSig` | The proxy detected recycled object addresses and rejected stale metadata. |
+| `incompatible` / `notReady` | Root layouts differed or the Corner pipeline was unavailable. |
+| `dropped` | Cumulative skipped calls. Compare readings several seconds apart. |
+
+The Adaptive session reached 15,729,556 direct and 65,732,634 indirect Corner calls with zero proxy drops at the recorded checkpoint. This counter does not rule out missing geometry or lighting artifacts. For troubleshooting, set `LARP_ROUTE_COST` to `0` in the launcher's environment map to use the previous routing rules.
 
 ## Quick start
 
-If you already have the Pascal runtime, use a separate copy for this version. Back up your settings and saves. Close the running game before replacing the runtime files.
+To run Adaptive, start with a separate copy of the Pascal runtime. The source ZIP requires a build. Back up your settings and saves. Close the running game before replacing the runtime files.
 
 1. [Build](#build-from-source) the executable and proxy together. Put both beside the existing `meshemu` directory. Only replace the **app-local** DLL.
-2. Copy [Start-Pascal.cmd](tools/pascal-corner/Start-Pascal.cmd) and [Start-Pascal.ps1](tools/pascal-corner/Start-Pascal.ps1) beside `larp.exe`. Double-click the CMD file and enter the game folder or executable path.
+2. Copy [Run Game Pascal.cmd](tools/pascal-corner/Run%20Game%20Pascal.cmd) and [Start-Pascal.ps1](tools/pascal-corner/Start-Pascal.ps1) beside `larp.exe`. Double-click the CMD file and enter the game folder or executable path.
 3. For the reference picture settings, start with a fresh settings file or choose **default** in F10. The launcher leaves saved picture settings in place. Check the log for the actual render size, upscaler and frame generation state.
 
 To keep an existing data folder and warm cache, pass the directory **containing** `data` and `cache` as `-DataRoot`. Without it the launcher uses the runtime directory. Use PowerShell from the repository root, replacing the example paths.
@@ -37,41 +92,6 @@ $run = @{
 ```
 
 `-CheckOnly` checks the layout without launching. Add `-Measure` to a normal launch for per-pass GPU timings. Detailed profiling can affect frame time and writes reports under `runs`. Keep it off for ordinary play.
-
-## Results
-
-GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Windows x64 · Series S mode. The game created an FSR 3.1.6 context with a **960×544 maximum render size and 1920×1080 output**. Frame generation was off at startup. These figures describe upscaled output. Native 1080p was not measured here.
-
-| Average draws per frame | Log samples | Median FPS | Median frame time | 95th percentile of sample averages |
-|---|---:|---:|---:|---:|
-| 6,000–7,999 | 84 | 17.2 | 58.2 ms | 68.7 ms |
-| 8,000–9,999 | 39 | 15.6 | 64.1 ms | 74.1 ms |
-| 10,000 and up | 14 | 14.6 | 68.6 ms | 78.0 ms |
-
-One play session on December 13, 2026, through 14:16:41 UTC. Each sample is a roughly five-second host report. The last column describes variation between reports, not a per-frame percentile. Draw count groups different scenes by workload. There was no matched-camera A/B run, so these numbers cannot isolate the gain from any one change. Other GPUs are unverified.
-
-**Warm start:** the pipeline report recorded 94,473 creations using stored blobs, zero without blobs and 20,769 shader-cache hits. The driver still spent time creating pipeline objects. A large startup queue alone does not mean the cache was lost.
-
-## What changed
-
-| Area | Behavior in this branch |
-|---|---|
-| Corner | Converts compatible mesh draws to vertex draws. Shared argument preparation preserves indirect order and respects GPU count buffers. |
-| Binding lifetime | Checks whether cached mesh metadata still belongs to the live D3D12 object. Distinct root signatures are accepted only when their stored layouts match byte for byte. |
-| Visibility | Compatible geometry can share ID passes, material tiles and meshlet filtering. Coverage depends on available local conversions. |
-| Lighting | The NoMesh-inspired preset adjusts indirect light, reflections, near-air brightness and the minimum light in dark scenes. |
-| Memory | The launcher requests **3,977 MiB** for streaming. The earlier automatic pool filled at 2,430.6 MiB on the reference PC. Use `-StreamBudget 3000` for a smaller pool. This setting is separate from the NVIDIA shader heap. |
-| Scheduling | Submit-ahead, deferred lists, GPU detiling and upload reuse are enabled in the preset. Async compute and detailed GPU profiling stay off by default. |
-
-## Corner diagnostics
-
-Read `logs\*-nomesh085-console.log` under the data root and `meshemu\meshemu.log` beside the executable. Check both logs because proxy drops do not necessarily appear in the host counters.
-
-- **stalePSO / staleSig** count recycled object addresses detected by the proxy. The old mesh metadata is rejected.
-- **incompatible** counts root layout mismatches. **notReady** counts indirect draws whose Corner pipeline was unavailable.
-- **dropped** is cumulative. Compare two lines several seconds apart while in the game world.
-
-The reference session recorded 20,365,886 direct and 92,143,621 indirect Corner calls, 22 stale PSO entries, zero incompatible layouts and **85 dropped calls** with 85 not-ready events. These are command counts, not frame counts. Missing geometry, temporal trails and lighting issues still need visual checks.
 
 ## Build from source
 
@@ -108,6 +128,6 @@ The script compares DXIL resource tables, group sizes, ray-query use and metadat
 
 ## Credits and license
 
-Based on [LarpCity](https://github.com/larpcity/larp) with work from [Meshemu / pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10), [NoMesh 0.8.5](https://github.com/cgz12345/larp-nomesh-patch/tree/2a724bba509957cdc76980daaeb6b5ef175f8706) and [Vodka](https://github.com/skuza-oss/vodka). The preset adapts selected techniques to this fork. It does not run the Vodka executable.
+Based on [LarpCity](https://github.com/larpcity/larp) with work from [Meshemu / pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10), [NoMesh 0.8.5](https://github.com/cgz12345/larp-nomesh-patch/tree/2a724bba509957cdc76980daaeb6b5ef175f8706) and [Vodka 0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d). The preset adapts selected techniques to this fork. It does not run the Vodka executable.
 
 [Project license](LICENSE) · [Proxy license](tools/pascal-corner/proxy/LICENSE) · [Third-party notices](tools/pascal-corner/proxy/THIRD_PARTY_NOTICES.md) · [Upstream credits](README.upstream.md#credits-contributors--license)

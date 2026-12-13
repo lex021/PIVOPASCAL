@@ -27,11 +27,76 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+// Conservative high-water marks for the 32 pages of a 2 MiB chunk.
+// A stale mark can force a full check but cannot hide a new write.
+const COLD_PAGES: usize = 32;
+struct Written {
+    pages: BTreeMap<usize, u64>,
+    chunks: BTreeMap<usize, u64>,
+}
+impl Written {
+    const fn new() -> Self {
+        Self { pages: BTreeMap::new(), chunks: BTreeMap::new() }
+    }
+
+    fn insert(&mut self, page: usize, now: u64) {
+        self.pages.insert(page, now);
+        let stamp = self.chunks.entry(page / COLD_PAGES).or_default();
+        *stamp = (*stamp).max(now);
+    }
+
+    fn range(&self, range: std::ops::Range<usize>) -> std::collections::btree_map::Range<'_, usize, u64> {
+        self.pages.range(range)
+    }
+
+    fn fresh(&self, first: usize, stamps: &[u64]) -> bool {
+        let last = first + stamps.len();
+        let mut chunks = self.chunks.range(first / COLD_PAGES..last.div_ceil(COLD_PAGES)).peekable();
+        let mut at = first;
+        while at < last {
+            let index = at / COLD_PAGES;
+            let end = last.min((index + 1) * COLD_PAGES);
+            let written = if chunks.peek().is_some_and(|&(&k, _)| k == index) {
+                *chunks.next().unwrap().1
+            } else { 0 };
+            // Partial copies retain a zero or an older timestamp. Fall back
+            // to the precise journal if any page could need refreshing.
+            if stamps[at-first..end-first].iter().copied().min().unwrap_or(0) < written.max(1) {
+                return false;
+            }
+            at = end;
+        }
+        true
+    }
+}
+
+pub(crate) fn cold_fresh(first: usize, stamps: &[u64]) -> bool {
+    if stamps.is_empty() || stamps[0] == 0 { return false; }
+    let Ok(j) = JOURNAL.try_read() else { return false };
+    ahead_covers(&j.ahead, first, first + stamps.len()) && j.written.fresh(first, stamps)
+}
+
+#[test]
+fn cold_skip_never_hides_a_write() {
+    let mut journal = Written::new();
+    let mut stamps = [4; 65];
+    assert!(journal.fresh(31, &stamps));
+    stamps[33] = 0;
+    assert!(!journal.fresh(31, &stamps));
+    stamps[33] = 4;
+    journal.insert(64, 5);
+    journal.insert(65, 3);
+    assert!(!journal.fresh(31, &stamps));
+    assert!(journal.fresh(31, &stamps[..33]));
+    stamps.fill(5);
+    assert!(journal.fresh(31, &stamps));
+}
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: Written,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -47,7 +112,7 @@ struct Journal {
 
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
-    written: BTreeMap::new(),
+    written: Written::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -2710,7 +2775,7 @@ mod tests {
     fn asked_any_and_writes_ahead_into_reuse_buffer_and_honor_ahead_bounds() {
         let mut j = Journal {
             asked: 42,
-            written: BTreeMap::new(),
+            written: Written::new(),
             found: Vec::new(),
             ahead: vec![(10, 20), (30, 40)],
             ahead_asked: 42,
@@ -2749,7 +2814,7 @@ mod tests {
 
         let mut j = Journal {
             asked: 100,
-            written: BTreeMap::new(),
+            written: Written::new(),
             found: Vec::new(),
             ahead: vec![(0, 4096)],
             ahead_asked: 100,
