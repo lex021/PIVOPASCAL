@@ -17,7 +17,7 @@ static route::Choice SceneRoute(ClState* s,UINT n,UINT slots){
     unsigned fallback=visibility?route::Visibility:route::Corner;
     if(!CostRouting() || !g_gp.on.load(std::memory_order_acquire))return {fallback,-1};
     unsigned mask=1u|(visibility?route::bit(route::Visibility):0u);
-    bool hybrid=n<=8;
+    bool hybrid=n<=8 || (s->sceneCutout && n<=16);
     const auto& rect=s->ras.sc[0];
     uint64_t key=route::mix(slots,(uint64_t(rect.right-rect.left)<<32)|UINT(rect.bottom-rect.top));
     for(unsigned i=0;i<n;++i){
@@ -64,7 +64,7 @@ static void FlushScene(List* l,ClState* s){
     const std::vector<RootArg>* prev=&s->gfx.args;
     const auto choice=SceneRoute(s,n,slots);
     const bool learning=CostRouting() && g_gp.on.load(std::memory_order_acquire);
-    const UINT sample=choice.sample<0?~0u:GpBegin(l,s,choice.sample,kRouteSample,true);
+    const UINT sample=learning?RouteBegin(l,s,choice):~0u;
     bool valid=true;
     if((learning || s->sceneCutout) && choice.path!=route::Visibility){
         // Original draw order and count buffers. No intermediate ID surface
@@ -128,7 +128,16 @@ static void FlushScene(List* l,ClState* s){
             CL_ORIG(t_clSetRoot[10],Hk_CSetUav)(l,3,bins.args->GetGPUVirtualAddress());
             for(UINT j=0;j<n;++j){
                 auto& r=s->scene[j];if(r.limit==1)continue;
-                UINT data[]={r.limit,r.slot,UINT(r.count!=nullptr)};
+                // Adjacent draw-only arguments have identical output stride. Keep
+                // all count-clipped ranges independent and replay roots in order.
+                UINT span=r.limit;
+                if(!r.count)while(j+1<n){
+                    auto& next=s->scene[j+1];
+                    if(!route::joinPack(r.off,r.slot,span,next.off,next.slot,next.limit,
+                            next.args==r.args,next.count!=nullptr))break;
+                    span+=next.limit;++j;
+                }
+                UINT data[]={span,r.slot,UINT(r.count!=nullptr)};
                 auto va=r.args->GetGPUVirtualAddress()+r.off;
                 CL_ORIG(t_clSetRoot[4],Hk_CSetCN)(l,0,3,data,0);
                 CL_ORIG(t_clSetRoot[8],Hk_CSetSrv)(l,1,va);
@@ -209,10 +218,7 @@ static void FlushScene(List* l,ClState* s){
         sceneStats.counted.fetch_add(counted,std::memory_order_relaxed);
         if(!(num&(num-1)) || !(num%8192))Log("Scene visibility packets=%llu maxRecords=%llu ranges=%llu indirectSlots=%llu countedRanges=%llu single=%llu clears=%llu lastRanges=%u",num,draws,sceneStats.ranges.load(),sceneStats.indirect.load(),sceneStats.counted.load(),sceneStats.single.load(),num,n);
     }
-    if(sample!=~0u){
-        if(!valid)g_gp.rec[sample/2].label=-1;
-        GpEnd(l,sample);
-    }
+    RouteEnd(l,sample,valid?-1:3);
     ApplyGfxArgs(l,s->gfx.args,prev);
     if(old)SetPso(l,old);
     if(topology && s->topo!=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)
@@ -223,7 +229,8 @@ static void FlushScene(List* l,ClState* s){
 static bool QueueScene(List* l,ClState* s,EmuPso* e,UINT groups,ID3D12CommandSignature* sig,
                        UINT limit,ID3D12Resource* args,UINT64 off,ID3D12Resource* count,UINT64 co){
     const bool cutout=!e->sceneMat && e->cutoutBatch && e->routeClass!=4 && e->preRs &&
-        SceneEnabled() && CostRouting() && s->visTargetCount==3 && limit==1;
+        SceneEnabled() && CostRouting() && s->visTargetCount==3 &&
+        (limit==1 || (sig && e->mapCS && bins.indirect));
     if(t_inEmu || s->npend || s->visibilityBlocked || !s->visTargetsValid || !s->visBound ||
        !s->visDS || !s->visRT || (!cutout && s->visTargetCount!=e->sceneTargets) || s->gfx.rs!=e->rs ||
        (!cutout && (!e->sceneId || !e->sceneMat || e->sceneOff<0)) || e->cornerVerts!=384 ||
@@ -240,7 +247,7 @@ static bool QueueScene(List* l,ClState* s,EmuPso* e,UINT groups,ID3D12CommandSig
         if(!args)return false;
         if(limit>1){
             auto readable=[](ID3D12Resource* b){return !(b->GetDesc().Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && b->GetGPUVirtualAddress();};
-            if(!e->sceneSig || !bins.indirect || !bins.scenePack || !readable(args) || (count&&!readable(count)))return false;
+            if((!cutout && (!e->sceneSig || !bins.scenePack)) || !bins.indirect || !readable(args) || (count&&!readable(count)))return false;
         }
         UINT tag=0,z=sizeof(tag);
         if(FAILED(sig->GetPrivateData(preDrawTag,&z,&tag)) || tag!=16)return false;

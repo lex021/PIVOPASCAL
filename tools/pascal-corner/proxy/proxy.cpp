@@ -2993,6 +2993,32 @@ static_assert(std::size(phases)==PhaseEnd-kGpKinds);
     uint8_t kind;
     uint16_t w, h;  // viewport when recorded (draws)
 };
+// Same ring index as the timestamp pair. Only allocated on explicit request.
+struct RouteQueries {
+    ID3D12QueryHeap* heap=nullptr;
+    ID3D12Resource* readback=nullptr;
+    const volatile D3D12_QUERY_DATA_PIPELINE_STATISTICS* data=nullptr;
+    bool enabled=false;
+    void init(ID3D12Device* d){
+        char val[8]={};
+        if(GetEnvironmentVariableA("LARP_ROUTE_STATS",val,sizeof(val))!=1 || val[0]!='1')return;
+        D3D12_QUERY_HEAP_DESC desc={D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,kGpN/2,0};
+        if(SUCCEEDED(d->CreateQueryHeap(&desc,IID_PPV_ARGS(&heap)))){
+            readback=MakeHeapBuffer(d,D3D12_HEAP_TYPE_READBACK,UINT64(desc.Count)*sizeof(*data),D3D12_RESOURCE_STATE_COPY_DEST);
+            void* ptr=nullptr;
+            if(readback && SUCCEEDED(readback->Map(0,nullptr,&ptr))){
+                data=static_cast<const volatile D3D12_QUERY_DATA_PIPELINE_STATISTICS*>(ptr);
+                enabled=true;
+            }else{
+                if(readback)readback->Release();
+                heap->Release();
+            }
+        }
+        Log("Route pipeline statistics enabled=%d",int(enabled));
+    }
+};
+static RouteQueries routeQueries;
+static constexpr uint8_t kRouteFull=253;
 struct GpState {
     std::once_flag once;
     std::atomic<bool> on{false};
@@ -3036,6 +3062,8 @@ static void GpReport(UINT64 upto, UINT64 cur, double wall) {
     std::vector<UINT64> cnt(nl + 1, 0);
     std::unordered_map<int,std::pair<double,UINT64>> stagePairs[PhaseEnd];
     double sub[PhaseEnd]={},peak[PhaseEnd]={}; UINT64 calls[PhaseEnd]={};
+    struct RouteTotal {double us=0;UINT64 packets=0,ia=0,vs=0,ps=0,cs=0;};
+    RouteTotal routes[4]={};
     double kind[kGpKinds] = {};
     UINT64 kcnt[kGpKinds] = {};
     std::unordered_map<uint32_t, std::pair<double, UINT64>> byVp;  // w << 16 | h -> time, calls (draws)
@@ -3046,6 +3074,13 @@ static void GpReport(UINT64 upto, UINT64 cur, double wall) {
         double us = (double)(t1 - t0) / g_gp.ticksPerUs;
         if (us > 2e6) continue;
         GpRec r = g_gp.rec[sl / 2];
+        if((r.kind==kRouteSample || r.kind==kRouteFull) && routeQueries.enabled){
+            const auto& q=routeQueries.data[sl/2];
+            auto& t=routes[r.label<0?3:r.label%4];
+            ++t.packets;t.us+=us;t.ia+=q.IAPrimitives;t.vs+=q.VSInvocations;
+            t.ps+=q.PSInvocations;t.cs+=q.CSInvocations;
+            if(r.kind==kRouteFull)continue;
+        }
         if(r.kind==kRouteSample) {
             if(r.label>=0 && unsigned(r.label)<route::capacity*4){
                 auto& model=route::table[r.label/4];
@@ -3078,6 +3113,11 @@ static void GpReport(UINT64 upto, UINT64 cur, double wall) {
             v.first += us;
             v.second++;
         }
+    }
+    for(unsigned path=0;path<4;path++){
+        const auto& t=routes[path];if(!t.packets)continue;
+        const char* names[]={"Corner","Hybrid","Visibility","mixed"};
+        Log("route GPU path=%s packets=%llu us=%.2f IA_primitives=%llu VS=%llu PS=%llu CS=%llu ring_loss=%d",names[path],t.packets,t.us,t.ia,t.vs,t.ps,t.cs,int(lost));
     }
     double total = 0;
     for (double v : kind) total += v;
@@ -3192,6 +3232,7 @@ static void GpInit(List* list) {
                 g_gp.lblBatch = LabelIndex("mesh batch draws");
             }
             Log("GPU route cost sampling=%d full profiling=%d",int(CostRouting()),int(g_gpWanted.load()));
+            if(CostRouting())routeQueries.init(d);
             g_gp.on = true;
             std::thread(GpThread).detach();
             Log("gpuprof: enabled (timestamp frequency %llu Hz, %u timestamps)", (unsigned long long)freq, kGpN);
@@ -3214,7 +3255,7 @@ static void GpFlush(List* self, ClState* s) {
 
 static UINT GpBegin(List* self, ClState* s, int label, uint8_t kind, bool force = false) {
     if (!g_gp.on.load(std::memory_order_relaxed) || (t_inEmu && !force) ||
-        (kind!=kRouteSample && !g_gpWanted.load(std::memory_order_relaxed))) return ~0u;
+        (kind!=kRouteSample && kind!=kRouteFull && !g_gpWanted.load(std::memory_order_relaxed))) return ~0u;
     D3D12_COMMAND_LIST_TYPE t = self->GetType();
     if (t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE) return ~0u;
     if (!s->gpHave || s->gpUsed + 2 > kGpBlock) {
@@ -3233,6 +3274,31 @@ static UINT GpBegin(List* self, ClState* s, int label, uint8_t kind, bool force 
 
 static void GpEnd(List* self, UINT slot) {
     if (slot != ~0u) ((EndQueryFn)ClVt(self, kClEndQuery))(self, g_gp.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot + 1);
+}
+
+// Called outside render passes, only on unobstructed direct command lists.
+static UINT RouteBegin(List* l,ClState* s,route::Choice choice){
+    const bool full=routeQueries.enabled;
+    if(!full && choice.sample<0)return ~0u;
+    const UINT slot=GpBegin(l,s,choice.sample<0?int(choice.path):choice.sample,choice.sample<0?kRouteFull:kRouteSample,true);
+    if(slot!=~0u && full)
+        ORIG(t_gen[52],l,EndQueryFn)(l,routeQueries.heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,slot/2);
+    return slot;
+}
+static void RouteEnd(List* l,UINT slot,int actual=-1){
+    if(slot==~0u)return;
+    auto& rec=g_gp.rec[slot/2];
+    if(actual>=0){
+        rec.label=actual;
+        rec.kind=kRouteFull; // incompatible/fallback samples must never train the requested path
+    }
+    if(routeQueries.enabled)
+        ORIG(t_clEndQuery,l,EndQueryFn)(l,routeQueries.heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,slot/2);
+    GpEnd(l,slot);
+    if(routeQueries.enabled){
+        ORIG(t_gen[54],l,ResolveFn)(l,routeQueries.heap,D3D12_QUERY_TYPE_PIPELINE_STATISTICS,slot/2,1,
+            routeQueries.readback,UINT64(slot/2)*sizeof(*routeQueries.data));
+    }
 }
 
 struct PhaseTimer{
@@ -3558,7 +3624,7 @@ static void STDMETHODCALLTYPE VisibilityTargets(List* l,UINT count,const D3D12_C
 }
 #include "resolve.h"
 template<class Draw> static void VisibilityDraw(List* l,ClState* s,EmuPso* e,
-    const ClState::Raster& raster,UINT workload,Draw draw,bool corner=false){
+    const ClState::Raster& raster,UINT workload,Draw draw,bool corner=false,bool* executed=nullptr){
     const auto kind=e->routeClass;
 
     auto single=[&](){
@@ -3625,6 +3691,7 @@ template<class Draw> static void VisibilityDraw(List* l,ClState* s,EmuPso* e,
         compact=vp.MinDepth>=0 && vp.MaxDepth<=1 && vp.MinDepth<vp.MaxDepth && bins.ready && e->binnedID && e->compactMaterial && workload%384==0 &&
             groups<=WorldBins::capacity && groups>=512 && UINT64(workload)*2>=area;
     }
+    if(executed)*executed=true;
     auto& v=visibilitySurface;
     auto rt=s->visRT->GetCPUDescriptorHandleForHeapStart();
     auto ds=s->visDS->GetCPUDescriptorHandleForHeapStart();
@@ -3673,10 +3740,15 @@ static void RouteStandalone(List* l,ClState* s,EmuPso* e,UINT workload,UINT buck
     key=route::mix(key,(uint64_t(s->vpW)<<32)|s->vpH);
     unsigned mask=1u|(indexed?2u:0u)|(ids?4u:0u);
     auto pick=route::choose(key,mask,indexed?route::Hybrid:route::Visibility);
-    const UINT stamp=pick.sample<0?~0u:GpBegin(l,s,pick.sample,kRouteSample,true);
-    if(pick.path==route::Visibility)VisibilityDraw(l,s,e,s->ras,workload,draw,true);
-    else if(pick.path==route::Corner || !pre(false))draw();
-    GpEnd(l,stamp);
+    const UINT stamp=RouteBegin(l,s,pick);
+    int fallback=-1;
+    if(pick.path==route::Visibility){
+        bool executed=false;
+        VisibilityDraw(l,s,e,s->ras,workload,draw,true,&executed);
+        if(!executed)fallback=route::Corner;
+    }else if(pick.path==route::Corner)draw();
+    else if(!pre(false)){draw();fallback=route::Corner;}
+    RouteEnd(l,stamp,fallback);
 }
 static void FlushBatch(List* self, ClState* s) {
     if (!s->npend) return;

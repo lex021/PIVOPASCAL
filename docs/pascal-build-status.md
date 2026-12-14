@@ -2,6 +2,32 @@
 
 This experimental LARP branch adds a Pascal-compatible rendering path for NVIDIA GPUs without native mesh-shader support. It is aimed at the GeForce GTX 1070 Ti.
 
+## Integration candidate (LarpCity 7ad8040b)
+
+Keep a separate cache for the first run. Shader code generation changed, so
+old compiled translations and PSO blobs cannot be assumed compatible.
+The Pascal proxy and its matched mesh conversion assets are required.
+
+* With LARP_MESH_CORNER=1, use packed per-pair barycentric inputs by default.
+  An explicit LARP_EMULATE_BARYCENTRICS setting takes precedence.
+* Contiguous, uncounted indirect ranges can share ScenePack preparation
+  within a 64-slot packet. Root state and draw order remain per record.
+  Count buffers stay separate. Cutout packets use only compatible prefilter variants.
+* Cull First protects the game's own depth pyramid, terrain, stencil and
+  vegetation culling programs. This does not add a separate depth pyramid.
+* Adaptations from skuza-oss/vodka (0585b408) cover guarded shader
+  simplifications and keeping a complete texture visible during mip changes.
+  The fork's entire resource manager is not interchangeable with this branch.
+
+For diagnostics set LARP_VISIBILITY_ADAPTIVE=1, LARP_ROUTE_COST=1 and
+LARP_ROUTE_STATS=1. The proxy logs route GPU totals per reporting interval
+for instrumented packets. IA_primitives counts input primitives, including
+replays. VS, PS and CS count invocations. Mixed packets do not train the
+route selector. The reporting thread reads delayed timestamps without a CPU
+wait. Missing results and ring wrap can undercount work. Do not equate
+these totals with frame time. Leave statistics off for performance runs
+because queries consume memory and add command overhead.
+
 ## Changes in this branch
 
 - A selected mesh-shader fallback compacts geometry to an index buffer and evaluates compatible vertex data in a synthesized conventional vertex shader.

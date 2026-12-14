@@ -54,7 +54,8 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchCSCull")
         || has("BatchNoCull")
         || has("CullMaskPass")
-        || n == "CS_Visibility"
+        || matches!(n, "CS_Visibility" | "CS_ComputeTerrainVisibility" | "PS_Prepass_StencilCulling"
+            | "CS_CullWaterPatches" | "CS_CullWaterPatchesUsingCalmingInfo")
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
@@ -100,6 +101,11 @@ mod tests {
             "CS_AllocBatchCSCullOutput",
             "x:CS_BatchCullMeshlets_Prev_deadbeef",
             "CS_Tree_BatchCull",
+            "CS_Grass_BatchCull",
+            "CS_InitDepthPyramidWithCpuOcclusion2x4",
+            "CS_ComputeTerrainVisibility",
+            "PS_Prepass_StencilCulling",
+            "CS_CullWaterPatchesUsingCalmingInfo",
             "CS_Visibility",
             "CS_CullMaskPass",
         ] {

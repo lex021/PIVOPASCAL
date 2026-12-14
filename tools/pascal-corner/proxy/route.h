@@ -10,6 +10,11 @@ namespace route {
 enum Path : unsigned { Corner, Hybrid, Visibility };
 constexpr unsigned capacity=8192, minSamples=6;
 constexpr unsigned bit(unsigned i){return 1u<<i;}
+inline bool joinPack(uint64_t start,unsigned slot,unsigned span,uint64_t next,
+                     unsigned nextSlot,unsigned limit,bool sameSource,bool counted){
+    return sameSource && !counted && limit>1 && slot<64 && span>1 && span<=64-slot &&
+        nextSlot==slot+span && limit<=64-nextSlot && next>=start && next-start==uint64_t(span)*16;
+}
 struct Choice { unsigned path; int sample; };
 struct Model {
     std::atomic<uint64_t> id{0};

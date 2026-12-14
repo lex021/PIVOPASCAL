@@ -14,6 +14,13 @@ int main(){
         auto best=choose(key,mask,Corner);
         assert(best.path==((mask&4)?Visibility:(mask&2)?Hybrid:Corner));
     }
+    assert(joinPack(64,2,4,128,6,58,true,false));
+    assert(!joinPack(64,2,4,128,6,59,true,false));
+    assert(!joinPack(64,2,4,128,6,2,true,true));
+    assert(!joinPack(64,2,4,128,6,2,false,false));
+    assert(!joinPack(64,2,4,144,6,2,true,false));
+    assert(!joinPack(UINT64_MAX-31,0,2,0,2,2,true,false));
+    assert(!joinPack(64,2,4,128,7,2,true,false));
     Model m; m.id=7;
     for(int i=0;i<20;i++){m.update(0,10);m.update(1,9.8);m.update(2,11);}
     assert(m.winner==Corner);
