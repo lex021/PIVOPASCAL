@@ -7,3 +7,8 @@ const part=(start,end)=>{
 };
 fs.mkdirSync("out",{recursive:true});
 fs.writeFileSync("out/bindings.h",part("static constexpr GUID meshPsoTag","\n}",).concat("\n}\n",part("static std::shared_mutex g_psoMu","\n}"),"\n}\n", part("static bool SameMeshLayout","static bool CornerBind")));
+
+const scene=fs.readFileSync("scene2/scene.h","utf8");
+const runs=scene.match(/struct SceneRuns \{[^]*?\n\};/);
+if(!runs)throw Error('missing scene run planner');
+fs.writeFileSync('out/scene-runs.h',runs[0]+'\n');

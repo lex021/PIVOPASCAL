@@ -6570,7 +6570,9 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     crate::cardzones::export::command(list, "mesh-direct", None);
+                    let _sample = crate::cardzones::visibility::begin(list, "direct", self.targets.len(), x, false, "mesh");
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    drop(_sample);
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -6894,7 +6896,9 @@ impl State {
             }
         }
         crate::cardzones::export::command(list, "corner", Some(max));
+        let _sample = crate::cardzones::visibility::begin(list, "translated", self.targets.len(), max, count_buffer.is_some(), p.stages.first().map_or("unknown", |s| s.shader.hash.as_str()));
         unsafe { list.list.ExecuteIndirect(&draw, max, &scratch, at, count_buffer, count_offset) };
+        drop(_sample);
         let n = crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(draws = n, "Pascal corner: recorded indirect mesh draws");
@@ -9447,6 +9451,7 @@ impl State {
                     // Conversion writes the scratch records in the original order.
                     unsafe {
                         crate::cardzones::export::command(list, "corner", Some(max));
+                        let _sample = crate::cardzones::visibility::begin(list, "indirect", self.targets.len(), max, counter.is_some(), p.stages.first().map_or("unknown", |s| s.shader.hash.as_str()));
                         list.list.ExecuteIndirect(
                             &draw, max, &scratch, at,
                             counter.as_ref().map(|(copy, _)| &copy.buffer),

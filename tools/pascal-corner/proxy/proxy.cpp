@@ -63,11 +63,16 @@ static PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE g_realSerializeRs;
 // ---------------------------------------------------------------------------------------------
 
 static std::wstring g_dir;  // <dll dir>\meshemu\  .
+#ifdef LARP_QUIET_PROXY
+static constexpr bool quietProxy=true;
+#else
+static constexpr bool quietProxy=false;
+#endif
 static FILE* g_log;
 static std::mutex g_logMu;
 
 static void Log(const char* fmt, ...) {
-    if (!g_log) return;
+    if (quietProxy || !g_log) return;
     std::lock_guard<std::mutex> lk(g_logMu);
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -84,7 +89,7 @@ static void Log(const char* fmt, ...) {
 #define LOG_N(limit, ...)                                  \
     do {                                                   \
         static std::atomic<int> _n{0};                     \
-        if (_n.fetch_add(1) < (limit)) Log(__VA_ARGS__);   \
+        if (!quietProxy && _n.fetch_add(1) < (limit)) Log(__VA_ARGS__);   \
     } while (0)
 
 static bool ReadFileBytes(const std::wstring& path, std::vector<char>& out) {
@@ -241,7 +246,7 @@ static SlotTab t_clClose, t_clReset, t_clClearState, t_clSetPipelineState, t_clS
     t_clIASetIndexBuffer;
 static SlotTab t_allocReset, t_libStorePipeline, t_libLoadPipeline;
 // Whole-frame GPU profiler (meshemu\gpuprof.txt) and skip list (meshemu\skip.txt).
-static SlotTab t_clEndQuery, t_gen[96];  // mesh batching: EndQuery and the generic flush hooks (genhooks.S)
+static SlotTab t_clBeginQuery, t_clEndQuery, t_gen[96];  // mesh batching: EndQuery and the generic flush hooks (genhooks.S)
 static SlotTab t_clDrawInstanced, t_clDrawIndexedInstanced, t_clDispatch, t_clCopyBufferRegion, t_clCopyTextureRegion,
     t_clCopyResource, t_clRSSetViewports, t_libLoadGraphicsPipeline, t_libLoadComputePipeline;
 enum { kLibLoadGraphicsPipeline = 9, kLibLoadComputePipeline = 10, kClCopyTextureRegion = 16, kClCopyResource = 17,
@@ -256,13 +261,29 @@ constexpr UINT kEmuSpace = 999;
 constexpr UINT kEmuOffDwords = 3;
 
 // Minimum static texture operations. Zero disables the complete experimental path.
+static std::atomic<bool> wideMaterialReady{false};
 static UINT MaterialSetting(){
     static const UINT mode=[](){char text[16]={};
         UINT n=GetEnvironmentVariableA("LARP_COMPUTE_MATERIAL",text,sizeof(text));
         return n && n<sizeof(text)?UINT(strtoul(text,nullptr,10)):0u;
     }();return mode;
 }
+static bool MaterialCost(){
+    static const bool active=[](){
+        char f[4]={};
+        const auto n=GetEnvironmentVariableA("LARP_MATERIAL_COST",f,4);
+        return MaterialSetting()!=0 && (!n || (n==1 && f[0]=='1'));
+    }();
+    return active;
+}
+static bool StaticMaterials(){
+    static const bool enabled=[](){char f[4]={};
+        return MaterialSetting() && GetEnvironmentVariableA("LARP_MATERIAL_STATIC",f,4)==1 && f[0]=='1';
+    }();
+    return enabled;
+}
 struct RsInfo {
+    unsigned char cbReg[64]={}; // space zero, encoded register + 1
     ID3D12RootSignature* pixelCompute=nullptr;UINT64 pixelMask=0;
     UINT numParams = 0;   // as seen by the app
     int emuUav = -1;      // index of appended root UAV (u0, space 999)
@@ -343,7 +364,13 @@ static ID3DBlob* RewriteRootSignature(const void* blob, SIZE_T len, RsInfo& info
     for (UINT i = 0; i < cparams.size(); i++) {
         auto& p = cparams[i];
         if (p.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL || p.ShaderVisibility == (pixel?D3D12_SHADER_VISIBILITY_PIXEL:D3D12_SHADER_VISIBILITY_MESH)) {
-            if(pixel && i<64)info.pixelMask|=1ull<<i;
+            if(pixel && i<64){
+                info.pixelMask|=1ull<<i;
+                if(p.ParameterType==D3D12_ROOT_PARAMETER_TYPE_CBV && !p.Descriptor.RegisterSpace && p.Descriptor.ShaderRegister<64)
+                    info.cbReg[i]=static_cast<unsigned char>(1+p.Descriptor.ShaderRegister);
+                if(p.ParameterType==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !p.Constants.RegisterSpace && p.Constants.ShaderRegister<64)
+                    info.cbReg[i]=static_cast<unsigned char>(1+p.Constants.ShaderRegister);
+            }
             p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             continue;
         }
@@ -444,7 +471,7 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateRootSignature(ID3D12Device* self, UINT
         ID3DBlob* pixel=nullptr;RsInfo pi;
         auto unused=RewriteRootSignature(blob,len,pi,&pixel,true);if(unused)unused->Release();
         if(pixel){
-            if(SUCCEEDED(orig(self,nodeMask,pixel->GetBufferPointer(),pixel->GetBufferSize(),IID_PPV_ARGS(&info.pixelCompute))))info.pixelMask=pi.pixelMask;
+            if(SUCCEEDED(orig(self,nodeMask,pixel->GetBufferPointer(),pixel->GetBufferSize(),IID_PPV_ARGS(&info.pixelCompute))))info.pixelMask=pi.pixelMask;std::copy_n(pi.cbReg,64,info.cbReg);
             pixel->Release();
         }
     }
@@ -574,6 +601,16 @@ static ID3D12Device* g_emu_dev();
 // cs/gfx pipelines, built as soon as converted shaders exist in the cache (possibly long after creation).
 #include "adaptive.h"
 #include "route.h"
+static unsigned FusedMode(){
+    static const unsigned mode=[](){char f[4]={};
+        if(GetEnvironmentVariableA("LARP_VISIBILITY_FUSED",f,4)!=1)return 0u;
+        return f[0]=='1'?1u:f[0]=='2'?2u:0u;
+    }();
+    return mode;
+}
+static bool FusedVisibility(){
+    return FusedMode()!=0;
+}
 static bool SceneEnabled(){
     static const bool enabled=[](){char flag[8]={};
         bool on=GetEnvironmentVariableA("LARP_SCENE_VISIBILITY",flag,sizeof(flag))==1 && flag[0]=='1';
@@ -588,13 +625,17 @@ struct EmuPso {
     std::atomic<bool> noPrecache{false};  // the precached conversion failed here: wait for the per-pair one
     bool amplification = false;
     ID3D12PipelineState* cs = nullptr;  // converted mesh shader
-    ID3D12PipelineState *mapCS=nullptr,*preCS=nullptr,*preVS=nullptr; ID3D12RootSignature* preRs=nullptr; int preUav=-1; UINT reverseWorld=0; ID3D12PipelineState *binnedID=nullptr,*compactMaterial=nullptr; UINT worldSamples=0; bool worldPair=false;
-    ID3D12PipelineState *sceneId=nullptr,*sceneMat=nullptr;
-    ID3D12RootSignature* matRoot=nullptr;UINT64 pixelMask=0;int matUav=-1,matSrv=-1;
+    ID3D12PipelineState *mapCS=nullptr,*preCS=nullptr,*preVS=nullptr; std::atomic<ID3D12RootSignature*> preRs{nullptr};
+    std::atomic<bool> preQueued{false};
+    std::wstring prePrefix;
+    std::vector<char> prePixel;
+    int preUav=-1; UINT reverseWorld=0; ID3D12PipelineState *binnedID=nullptr,*compactMaterial=nullptr; UINT worldSamples=0; bool worldPair=false;
+    ID3D12PipelineState *sceneId=nullptr,*sceneMat=nullptr,*sceneFused=nullptr;
+    std::string materialCode;bool matWide=false,matDense=false;ID3D12RootSignature* matRoot=nullptr;UINT64 pixelMask=0;int matUav=-1,matSrv=-1;
     ID3D12PipelineState *captureQuad=nullptr,*shadeQuad=nullptr,*replayQuad=nullptr;
     ID3D12CommandSignature* sceneSig=nullptr;
     int cullSrv=-1;
-    int sceneOff=-1; UINT sceneTargets=0,sceneMask=0; bool sceneReverse=false;
+    int sceneOff=-1; UINT sceneTargets=0,sceneMask=0; bool sceneReverse=false,scenePrepass=false;
     std::atomic<UINT64> visibilityCount{0}; ID3D12PipelineState *idPass=nullptr,*materialPass=nullptr,*cornerId=nullptr,*cornerMaterial=nullptr,*shadowPass=nullptr;
     ID3D12PipelineState* gfx = nullptr; // generated VS + original PS
     ID3D12RootSignature* rs = nullptr;
@@ -704,7 +745,7 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
         cmd = L"python -I \"" + script + L"\" " + args;
     }
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-    HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+    HANDLE logf = quietProxy ? CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) : CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW si = {sizeof(si)};
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -1363,6 +1404,7 @@ static bool BuildEmu(EmuPso* e, ID3D12Device2* dev, const char** why) {
             return true;
         };
         if(eligible()){
+            LOG_N(6,"World compatible ms=%s ps=%s MRT=%u",e->ms.c_str(),e->ps.c_str(),e->sceneTargets);
             std::vector<char> ids,material;
             auto base=g_dir+L"visibility\\"+Widen(e->ms+"_"+e->ps);
             if(ReadFileBytes(base+L".ids.dxil",ids)&&ReadFileBytes(base+L".resolve.dxil",material)){
@@ -1460,6 +1502,56 @@ static std::atomic<uint64_t> g_cornerBuilt{0}, g_cornerRefused{0};
 static std::atomic<ID3D12Device2*> g_cornerDev{nullptr};  // the device mesh pipelines are made on (kept)
 #include "scene2/pack.h"
 static std::atomic<bool> meshletReady{false};
+#include "precorner/runtime.h"
+static void CreatePre(EmuPso* e,ID3D12Device2* dev,RsInfo* ri,const std::wstring& prefix,
+                      std::vector<char>& csCode,const std::vector<char>& vsCode,const std::vector<char>& alpha){
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd={}; cd.pRootSignature=ri->compute;cd.CS={csCode.data(),csCode.size()};
+        HRESULT ch=dev->CreateComputePipelineState(&cd,IID_PPV_ARGS(&e->preCS));
+    StreamBuilder b;
+    b.raw(e->baseStream.data(), e->baseStream.size());
+    // The main view's depth-only pipelines are pushed back (g_cornerPrepassBias).
+    if (int bias = PrepassBias(e)) BiasStream(b.buf, -bias);
+    const auto& pixel=alpha.empty()?e->psBytes:alpha;
+    std::vector<char> optimized;
+    if(!alpha.empty()){
+        auto file=g_dir+L"../cutout/"+Widen(ShaderId({alpha.data(),alpha.size()}))+L".dxil";
+        if(!ReadFileBytes(file,optimized))optimized.clear();
+    }
+    const auto& selected=optimized.empty()?pixel:optimized;
+    const auto pixelOffset=b.buf.size();
+    if (!pixel.empty())
+        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{selected.data(), selected.size()});
+    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsCode.data(), vsCode.size()});
+    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    auto nd = b.desc();
+    ID3D12PipelineState* pso = nullptr;
+    HRESULT hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
+                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&pso));
+    if(FAILED(hr) && !optimized.empty()){
+        b.buf.resize(pixelOffset);
+        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,D3D12_SHADER_BYTECODE{pixel.data(),pixel.size()});
+        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,D3D12_SHADER_BYTECODE{vsCode.data(),vsCode.size()});
+        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+        nd=b.desc();
+        pso=nullptr;
+        hr=ORIG(t_devCreatePipelineState,dev,HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*,const D3D12_PIPELINE_STATE_STREAM_DESC*,REFIID,void**))(dev,&nd,IID_PPV_ARGS(&pso));
+    }
+        if(SUCCEEDED(hr)&&SUCCEEDED(ch)){e->preVS=pso;e->preUav=ri->emuUav;}else{if(pso)pso->Release();if(e->preCS){e->preCS->Release();e->preCS=nullptr;}}
+        if(e->preVS&&ReadFileBytes(prefix+L".mapCS.dxil",csCode)){cd.CS={csCode.data(),csCode.size()};dev->CreateComputePipelineState(&cd,IID_PPV_ARGS(&e->mapCS));}
+    LOG_N(48,"PreCorner ps=%s CS=%08x VS=%08x",e->ps.c_str(),ch,hr);
+    if(e->preVS){
+        e->preRs.store(ri->compute,std::memory_order_release);
+        if(!e->prePrefix.empty())LOG_N(16,"PreCorner generated ready ms=%s ps=%s mapped=%d",e->ms.c_str(),e->ps.c_str(),int(e->mapCS!=nullptr));
+    }
+}
+static void LatePre(EmuPso* e){
+    auto d=g_cornerDev.load(std::memory_order_acquire);
+    auto ri=FindRs(e->rs);
+    std::vector<char> cs,vs;
+    if(d && ri && ri->compute && ri->emuUav>=0 &&
+       ReadFileBytes(e->prePrefix+L".preCS.dxil",cs) && ReadFileBytes(e->prePrefix+L".preVS.dxil",vs))
+        CreatePre(e,d,ri,e->prePrefix,cs,vs,e->prePixel);
+}
 static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
     if (!g_cornerDev.load(std::memory_order_relaxed)) {
         ID3D12Device2* none = nullptr;
@@ -1507,7 +1599,7 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
     };
     HRESULT hr=leanPS.empty()?E_FAIL:buildColor(leanPS);
     if(!leanPS.empty())LOG_N(24,"Corner lean material %s hr=%08x",tag.c_str(),hr);
-    if(FAILED(hr))hr=buildColor(e->psBytes);
+    if(FAILED(hr)){leanPS.clear();hr=buildColor(e->psBytes);}
     if (FAILED(hr)) {
         e->cornerNo = true;
         g_cornerRefused.fetch_add(1);
@@ -1568,7 +1660,7 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
                 auto ds1=view.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1);
                 if(!ds1)return false;
                 const auto& d=((const SubObj<D3D12_DEPTH_STENCIL_DESC1>*)ds1->ptr)->inner;
-                if(d.DepthBoundsTestEnable)return false;
+                if(d.DepthBoundsTestEnable && !candidate)return false;
                 depth.DepthEnable=d.DepthEnable;depth.DepthWriteMask=d.DepthWriteMask;depth.DepthFunc=d.DepthFunc;
                 depth.StencilReadMask=d.StencilReadMask;depth.StencilEnable=d.StencilEnable;depth.StencilWriteMask=d.StencilWriteMask;
                 depth.FrontFace=d.FrontFace;depth.BackFace=d.BackFace;
@@ -1582,16 +1674,27 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
             if(shadow)return depth.DepthEnable && depth.DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL &&
                 ((const SubObj<D3D12_RT_FORMAT_ARRAY>*)rt->ptr)->inner.NumRenderTargets==0 &&
                 ((const SubObj<DXGI_SAMPLE_DESC>*)sm->ptr)->inner.Count==1;
-            if(!depth.DepthEnable || depth.DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ALL ||
-               (depth.DepthFunc!=D3D12_COMPARISON_FUNC_GREATER_EQUAL && depth.DepthFunc!=D3D12_COMPARISON_FUNC_LESS_EQUAL))return false;
+            // The ID pass executes the actual game test. A winning fragment
+            // either wrote its own depth, or already matched the game prepass.
+            // A read-only LESS/GREATER test does not provide this guarantee.
+            const bool equal=depth.DepthFunc==D3D12_COMPARISON_FUNC_EQUAL;
+            const bool writes=depth.DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL;
+            const bool ordered=depth.DepthFunc==D3D12_COMPARISON_FUNC_GREATER_EQUAL ||
+                depth.DepthFunc==D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            const bool strict=depth.DepthFunc==D3D12_COMPARISON_FUNC_GREATER ||
+                depth.DepthFunc==D3D12_COMPARISON_FUNC_LESS;
+            if(!depth.DepthEnable || !((ordered && writes) || (candidate && (equal || (strict && writes)))))return false;
+            e->scenePrepass=candidate && equal && !writes;
             // The ID pass alone runs the original stencil tests and updates.
             // Re-testing NOT_EQUAL after REPLACE would reject the winner.
             const UINT targets=((const SubObj<D3D12_RT_FORMAT_ARRAY>*)rt->ptr)->inner.NumRenderTargets;
             if(candidate){
-                if(targets!=candidate->targets || targets!=6)return false;
+                // Three-target cutouts use the generated ID PS with the original
+                // discard instructions. Only use them with a tagged scene VS.
+                if(targets!=candidate->targets)return false;
                 e->reverseWorld=depth.DepthFunc==D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-                if(depth.StencilEnable && depth.StencilWriteMask && (depth.StencilReadMask & depth.StencilWriteMask)
-                   && (front.StencilFunc!=D3D12_COMPARISON_FUNC_ALWAYS || back.StencilFunc!=D3D12_COMPARISON_FUNC_ALWAYS))return false;
+                // Replay uses the original winning ID with depth EQUAL and stencil disabled.
+                // The original ID pass owns all stencil reads and writes.
                 auto safe=[](const D3D12_DEPTH_STENCILOP_DESC& f){
                     return f.StencilFailOp==D3D12_STENCIL_OP_KEEP && f.StencilDepthFailOp==D3D12_STENCIL_OP_KEEP &&
                       (f.StencilPassOp==D3D12_STENCIL_OP_KEEP||f.StencilPassOp==D3D12_STENCIL_OP_REPLACE);
@@ -1616,7 +1719,7 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
             bool captureOnly=false;
             auto base=g_dir+(candidate?L"world\\":L"visibility\\")+Widen(e->ms+"_"+e->ps);
             if(ReadFileBytes(base+L".vs.dxil",tagged)&&ReadFileBytes(base+(shadow?L".shadow.dxil":L".ids.dxil"),ids)&&(shadow||ReadFileBytes(base+L".resolve.dxil",material))){
-                auto create=[&](std::vector<char>& code,bool first,ID3D12PipelineState** dest){
+                auto create=[&](std::vector<char>& code,bool first,ID3D12PipelineState** dest,bool fused=false){
                     StreamBuilder builder;
                     builder.raw(e->baseStream.data(),e->baseStream.size());
                     if(int bias=PrepassBias(e)) BiasStream(builder.buf,-bias);
@@ -1630,11 +1733,31 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
                         };
                         if(auto ds=resolve.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL))
                             readonlyDepth(((SubObj<D3D12_DEPTH_STENCIL_DESC>*)ds->ptr)->inner);
-                        else if(auto ds1=resolve.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1))
-                            readonlyDepth(((SubObj<D3D12_DEPTH_STENCIL_DESC1>*)ds1->ptr)->inner);
+                        else if(auto ds1=resolve.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)){
+                            auto& replayDepth=((SubObj<D3D12_DEPTH_STENCIL_DESC1>*)ds1->ptr)->inner;
+                            readonlyDepth(replayDepth);
+                            replayDepth.DepthBoundsTestEnable=FALSE;
+                        }
                         else return;
                     }
-                    if(first || captureOnly){
+                    if(fused){
+                        // Original depth, stencil and material write masks. Append a single ID RTV.
+                        auto tmp=builder.desc();StreamView view(&tmp);
+                        if(!view.ok)return;
+                        auto rt=view.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
+                        auto bl=view.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND);
+                        if(!rt||!bl)return;
+                        auto& targets=((SubObj<D3D12_RT_FORMAT_ARRAY>*)rt->ptr)->inner;
+                        if(targets.NumRenderTargets!=e->sceneTargets || e->sceneTargets>6)return;
+                        targets.RTFormats[targets.NumRenderTargets++]=DXGI_FORMAT_R32_UINT;
+                        auto& blend=((SubObj<D3D12_BLEND_DESC>*)bl->ptr)->inner;
+                        if(!blend.IndependentBlendEnable){
+                            for(UINT i=1;i<e->sceneTargets;i++)blend.RenderTarget[i]=blend.RenderTarget[0];
+                            blend.IndependentBlendEnable=TRUE;
+                        }
+                        auto& id=blend.RenderTarget[e->sceneTargets];
+                        id=blend.RenderTarget[0];id.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED;
+                    }else if(first || captureOnly){
                         auto tmp=builder.desc();StreamView view(&tmp);
                         auto rt=view.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
                         auto bl=view.find(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND);
@@ -1662,54 +1785,131 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
                     if(ri && ri->emuOff>=0 && ReadFileBytes(g_dir+L"world\\scene\\"+Widen(key)+L".dxil",sceneVS)){
                         e->sceneOff=ri->emuOff;
                         tagged.swap(sceneVS);
-                        create(ids,true,&e->sceneId);
+                        // Match each optional binary to the exact original DXBC container.
+                        static const bool foliage=[](){char f[4]={};return GetEnvironmentVariableA("LARP_ALPHA_REPLAY",f,4)==1 && f[0]=='1';}();
+                        auto variant=[&](const wchar_t* folder,const std::vector<char>& source,std::vector<char>& dest){
+                            return foliage && candidate && source.size()>=20 &&
+                                ReadFileBytes(g_dir+L"../"+folder+L"/"+Widen(ShaderId({source.data(),source.size()}))+L".dxil",dest);
+                        };
+                        std::vector<char> leanId,earlyReplay;
+                        if(variant(L"alpha",ids,leanId))create(leanId,true,&e->sceneId);
+                        if(!e->sceneId)create(ids,true,&e->sceneId);
+                        auto resolveMaterial=[&](){
+                            // The resolve PSO disables stencil/depth writes. The ID writer retains discard.
+                            if(!earlyReplay.empty())create(earlyReplay,false,&e->sceneMat);
+                            if(!e->sceneMat)create(material,false,&e->sceneMat);
+                        };
+                        if(e->sceneId)variant(L"early",material,earlyReplay);
+                        if(candidate && e->sceneId && FusedVisibility()){
+                            std::vector<char> ps;
+                            auto file=g_dir+L"..\\fused\\"+Widen(ShaderId({material.data(),material.size()}))+
+                                      L"."+std::to_wstring(e->sceneTargets)+L".dxil";
+                            if(ReadFileBytes(file,ps)){
+                                create(ps,true,&e->sceneFused,true);
+                                if(e->sceneFused)LOG_N(4,"Fused visibility ready %s",key.c_str());
+                            }
+                        }
                         if(e->sceneId){
                             std::vector<char> filtered;
                             if(ri->emuArgs>=0 && meshletReady.load() && ReadFileBytes(g_dir+L"world\\cull4\\"+Widen(key)+L".dxil",filtered)){
-                                tagged.swap(filtered);create(material,false,&e->sceneMat);
+                                tagged.swap(filtered);resolveMaterial();
                                 if(e->sceneMat){e->cullSrv=ri->emuArgs;LOG_N(6,"Meshlet filter pair ready %s",key.c_str());}
                                 else{tagged.swap(filtered);LOG_N(8,"Meshlet filter PSO fallback %s",key.c_str());}
                             }
-                            if(!e->sceneMat)create(material,false,&e->sceneMat);
+                            if(!e->sceneMat)resolveMaterial();
                         }
                         if(candidate && e->sceneMat && ri->pixelCompute && candidate->samples>=MaterialSetting() && MaterialSetting()){
                             static const char* pairsCS[]={
 #include "stage4/pairs.h"
                             };
                             auto name=e->ms+"_"+e->ps;
-                            if(std::binary_search(std::begin(pairsCS),std::end(pairsCS),name,[](const std::string& a,const std::string& b){return a<b;})){
-                                auto file=g_dir+L"world\\material\\"+Widen(name);
+                            static const char* extra[]={
+#include "stage4/extra.h"
+                            };
+                            auto has=[&](auto& list){return std::binary_search(std::begin(list),std::end(list),name,[](const std::string& a,const std::string& b){return a<b;});};
+                            const bool extended=has(extra);
+                            if(extended || has(pairsCS)){
+                                auto file=g_dir+(extended?L"..\\mat-extra\\":L"world\\material\\")+Widen(name);
                                 std::vector<char> cap,cs,replay;
                                 if(ReadFileBytes(file+L".cs.dxil",cs)&&ReadFileBytes(file+L".capture.dxil",cap)&&ReadFileBytes(file+L".replay.dxil",replay)){
                                     D3D12_COMPUTE_PIPELINE_STATE_DESC d={};d.pRootSignature=ri->pixelCompute;d.CS={cs.data(),cs.size()};
-                                    if(SUCCEEDED(dev->CreateComputePipelineState(&d,IID_PPV_ARGS(&e->shadeQuad)))){
-                                        captureOnly=true;create(cap,false,&e->captureQuad);captureOnly=false;
-                                        if(e->captureQuad)create(replay,false,&e->replayQuad);
+                                    const auto csKey=ShaderId({cs.data(),cs.size()});
+                                    const auto packed=g_dir+L"material-dense\\"+Widen(name+"."+csKey+"."+ShaderId({replay.data(),replay.size()}));
+                                    std::vector<char> packedCS,packedPS;
+                                    if(ReadFileBytes(packed+L".cs.dxil",packedCS) && ReadFileBytes(packed+L".replay.dxil",packedPS)){
+                                        d.CS={packedCS.data(),packedCS.size()};
+                                        if(SUCCEEDED(dev->CreateComputePipelineState(&d,IID_PPV_ARGS(&e->shadeQuad)))){
+                                            create(packedPS,false,&e->replayQuad);
+                                            if(!e->replayQuad){e->shadeQuad->Release();e->shadeQuad=nullptr;}
+                                            else{e->matDense=true;LOG_N(6,"Dense material ready %s",name.c_str());}
+                                        }
                                     }
-                                    if(e->replayQuad){e->matRoot=ri->pixelCompute;e->pixelMask=ri->pixelMask;e->matUav=ri->emuUav;e->matSrv=ri->emuSrv;}
+                                    d.CS={cs.data(),cs.size()};
+                                    if(e->shadeQuad || SUCCEEDED(dev->CreateComputePipelineState(&d,IID_PPV_ARGS(&e->shadeQuad)))){
+                                        captureOnly=true;
+                                        std::vector<char> wide;
+                                        // Preserve both the base and wide bounds by matching the actual capture.
+                                        auto createCapture=[&](std::vector<char>& original){
+                                            static const bool wave=[](){char f[4]={};return GetEnvironmentVariableA("LARP_WAVE_CAPTURE",f,4)==1 && f[0]=='1';}();
+                                            if(wave){
+                                                std::vector<char> batched;
+                                                auto file=g_dir+L"../capture/"+Widen(ShaderId({original.data(),original.size()}))+L".dxil";
+                                                if(ReadFileBytes(file,batched))create(batched,false,&e->captureQuad);
+                                            }
+                                            if(!e->captureQuad)create(original,false,&e->captureQuad);
+                                        };
+                                        // Only accept the sibling of this exact capture/compute
+                                        // pair. An unpatched capture must retain the 8192 limit.
+                                        if(wideMaterialReady.load() && ReadFileBytes(g_dir+L"material-wide\\"+Widen(name)+L".wide."+Widen(
+                                           ShaderId({cap.data(),cap.size()})+"."+ShaderId({cs.data(),cs.size()}))+L".dxil",wide)){
+                                            createCapture(wide);
+                                            e->matWide=e->captureQuad!=nullptr;
+                                        }
+                                        if(!e->captureQuad)createCapture(cap);
+                                        captureOnly=false;
+                                        if(e->captureQuad && !e->replayQuad)create(replay,false,&e->replayQuad);
+                                        if(!e->captureQuad && e->replayQuad){e->replayQuad->Release();e->replayQuad=nullptr;}
+                                    }
+                                    if(e->replayQuad){e->materialCode=e->matDense?ShaderId({packedCS.data(),packedCS.size()}):csKey;e->matRoot=ri->pixelCompute;e->pixelMask=ri->pixelMask;
+                                        // Only ignore root CBVs proven unused by this exact compiled CS.
+                                        struct Usage{const char* id;UINT64 used;};
+                                        static const Usage usage[]={
+#include "stage4/cbv.h"
+                                        };
+                                        auto it=std::lower_bound(std::begin(usage),std::end(usage),e->materialCode,
+                                            [](const Usage& a,const std::string& b){return a.id<b;});
+                                        if(it!=std::end(usage) && e->materialCode==it->id)
+                                            for(UINT k=0;k<64;++k)if(ri->cbReg[k] && !(it->used&(1ull<<(ri->cbReg[k]-1))))
+                                                e->pixelMask&=~(1ull<<k);
+                                        e->matUav=ri->emuUav;e->matSrv=ri->emuSrv;}
                                     else{if(e->captureQuad)e->captureQuad->Release();if(e->shadeQuad)e->shadeQuad->Release();e->captureQuad=e->shadeQuad=nullptr;}
                                     Log("Compute material %s pair=%s samples=%u",e->matRoot?"ready":"fallback",name.c_str(),candidate->samples);
                                 }
                             }
                         }
                         tagged.swap(sceneVS);
+                        if(!e->sceneMat && e->sceneFused){e->sceneFused->Release();e->sceneFused=nullptr;}
                         if(!e->sceneMat && e->sceneId){e->sceneId->Release();e->sceneId=nullptr;}
                     }
-                    if(e->sceneMat)e->sceneSig=SceneSignature(dev,e->rs,e->sceneOff);
+                    if(e->sceneMat){
+                        e->sceneSig=SceneSignature(dev,e->rs,e->sceneOff);
+                        if(candidate)e->worldSamples=candidate->samples;
+                    }
                     if(!e->sceneMat)LOG_N(12,"Scene pair fallback vs=%s slot=%d",key.c_str(),e->sceneOff);
                     else LOG_N(8,"Scene pair ready ms=%s ps=%s MRT=%u",e->ms.c_str(),e->ps.c_str(),e->sceneTargets);
                 }
                 // A zero object offset is the original single-draw layout.
                 // Avoid keeping a second copy of both driver pipelines alive.
-                if(e->sceneMat){
+                // Three-target world pairs require packet-specific bindings.
+                if(e->sceneMat && (!candidate || candidate->targets==6)){
                     e->cornerId=e->sceneId;e->cornerMaterial=e->sceneMat;
-                }else{
+                }else if(!candidate || candidate->targets==6){
                     create(ids,true,&e->cornerId);
                     if(e->cornerId)create(material,false,&e->cornerMaterial);
                     if(!e->cornerMaterial&&e->cornerId){e->cornerId->Release();e->cornerId=nullptr;}
                 }
-                if(candidate && !e->cornerMaterial)LOG_N(32,"World visibility fallback PSO ms=%s ps=%s",e->ms.c_str(),e->ps.c_str());
-                if(candidate && e->cornerMaterial){
+                if(candidate && !e->sceneMat && !e->cornerMaterial)LOG_N(32,"World visibility fallback PSO ms=%s ps=%s",e->ms.c_str(),e->ps.c_str());
+                if(candidate && e->cornerMaterial && candidate->targets==6){
                     std::vector<char> pixel,vertex,packed;
                     auto cached=g_dir+L"world\\live\\"+Widen(e->ms+"_"+e->ps);
                     if(ReadFileBytes(cached+L".compactVS.dxil",vertex)&&ReadFileBytes(cached+L".binPS.dxil",pixel)&&ReadFileBytes(cached+L".binID.dxil",packed)){
@@ -1721,11 +1921,13 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
                     e->worldSamples=candidate->samples;e->worldPair=true;
                     LOG_N(24,"World visibility ready %s %s samples=%u",e->ms.c_str(),e->ps.c_str(),e->worldSamples);
                 }
-                Log("Corner visibility pair %s %s",e->ps.c_str(),e->cornerMaterial?"ready":"fallback");
+                Log("Corner visibility pair %s %s ms=%s MRT=%u scene=%d standalone=%d indirect=%d",e->ps.c_str(),
+                    (e->sceneMat || e->cornerMaterial)?"ready":"fallback",e->ms.c_str(),e->sceneTargets,
+                    !!e->sceneMat,!!e->cornerMaterial,!!e->sceneSig);
                 }
             }
         }
-        else LOG_N(32,"Corner visibility state fallback %s",e->ps.c_str());
+        else LOG_N(32,"Corner visibility state fallback %s cls=%04x targets=%u depth=%u writes=%u stencil=%u",e->ps.c_str(),e->cls,(e->cls>>7)&15,(e->cls>>1)&15,(e->cls>>6)&1,(e->cls>>14)&1);
     }
     static const bool preEnabled=[](){char f[8]={};return GetEnvironmentVariableA("LARP_PRECORNER",f,sizeof(f))!=1||f[0]!=48;}();
     static const bool cutouts=[](){char f[8]={};return GetEnvironmentVariableA("LARP_CUTOUT_BATCH",f,sizeof(f))!=1||f[0]!='0';}();
@@ -1739,31 +1941,30 @@ static bool BuildCorner(EmuPso* e, ID3D12Device2* dev) {
         if(cut && e->routeClass!=4 && !ReadFileBytes(root+Widen(e->ps)+L".alpha.dxil",alpha))alpha.clear();
         if(!cut)LOG_N(12,"Cutout batch source mismatch %s",e->ps.c_str());
     }
-    if(preEnabled && ((candidate && e->worldPair)||cut)){
+    if(preEnabled && g_batch.load() && verts==384 && prims==128 && threads==128){
         auto ri=FindRs(e->rs); std::vector<char> csCode,vsCode;
-        auto prefix=g_dir+L"world\\pre\\"+Widen(e->ms+"_"+e->ps);
-        if(ri && ri->compute && ri->emuUav>=0 && ReadFileBytes(prefix+L".preCS.dxil",csCode) && ReadFileBytes(prefix+L".preVS.dxil",vsCode)){
-        D3D12_COMPUTE_PIPELINE_STATE_DESC cd={}; cd.pRootSignature=ri->compute;cd.CS={csCode.data(),csCode.size()};
-        HRESULT ch=dev->CreateComputePipelineState(&cd,IID_PPV_ARGS(&e->preCS));
-    StreamBuilder b;
-    b.raw(e->baseStream.data(), e->baseStream.size());
-    // The main view's depth-only pipelines are pushed back (g_cornerPrepassBias).
-    if (int bias = PrepassBias(e)) BiasStream(b.buf, -bias);
-    const auto& pixel=alpha.empty()?e->psBytes:alpha;
-    if (!pixel.empty())
-        b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{pixel.data(), pixel.size()});
-    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE{vsCode.data(), vsCode.size()});
-    b.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-    auto nd = b.desc();
-    ID3D12PipelineState* pso = nullptr;
-    HRESULT hr = ORIG(t_devCreatePipelineState, dev, HRESULT(STDMETHODCALLTYPE*)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*,
-                                                                       REFIID, void**))(dev, &nd, IID_PPV_ARGS(&pso));
-        if(SUCCEEDED(hr)&&SUCCEEDED(ch)){e->preVS=pso;e->preRs=ri->compute;e->preUav=ri->emuUav;}else{if(pso)pso->Release();if(e->preCS){e->preCS->Release();e->preCS=nullptr;}}
-        if(e->preRs&&ReadFileBytes(prefix+L".mapCS.dxil",csCode)){cd.CS={csCode.data(),csCode.size()};dev->CreateComputePipelineState(&cd,IID_PPV_ARGS(&e->mapCS));}
-        e->cutoutBatch=cut && e->preRs;
-        if(cut)LOG_N(32,"Cutout batch ps=%s shadow=%d direct=%d indirect=%d alpha=%d",e->ps.c_str(),int(e->routeClass==4),int(e->cutoutBatch),int(e->mapCS!=nullptr),int(!alpha.empty()));
-        LOG_N(48,"PreCorner ps=%s CS=%08x VS=%08x",e->ps.c_str(),ch,hr);
-    }}
+        std::wstring prefix;
+        auto loadPair=[&](){
+            return !prefix.empty() && ReadFileBytes(prefix+L".preCS.dxil",csCode) &&
+                   ReadFileBytes(prefix+L".preVS.dxil",vsCode);
+        };
+        bool loaded=false;
+        if(ri && ri->compute && ri->emuUav>=0){
+            if((candidate && e->worldPair)||cut){
+                prefix=g_dir+L"world\\pre\\"+Widen(e->ms+"_"+e->ps);
+                loaded=loadPair();
+            }
+            if(!loaded){
+                e->prePrefix=GeneratedPre(dev,vsBytes,leanPS.empty()?e->psBytes:leanPS);
+                if(!e->prePrefix.empty())e->prePixel=std::move(leanPS);
+            }
+        }
+        if(loaded){
+            CreatePre(e,dev,ri,prefix,csCode,vsCode,alpha);
+            e->cutoutBatch=cut && e->preRs.load();
+            if(cut)LOG_N(32,"Cutout batch ps=%s shadow=%d direct=%d indirect=%d alpha=%d",e->ps.c_str(),int(e->routeClass==4),int(e->cutoutBatch),int(e->mapCS!=nullptr),int(!alpha.empty()));
+        }
+    }
     e->corner = pso;
     e->cornerVerts = verts;
     e->cornerReady.store(true, std::memory_order_release);
@@ -1816,18 +2017,25 @@ static bool LateEmu(EmuPso* e) {
     return ok;
 }
 
-static void BuildLater(EmuPso* e, bool corner) {
+static std::deque<EmuPso*> g_preQueue;
+static void BuildLater(EmuPso* e, bool corner, bool pre=false) {
     static std::once_flag started;
     std::call_once(started, [] {
         std::thread([] {
             for (;;) {
-                std::pair<EmuPso*, bool> job;
+                std::pair<EmuPso*, bool> job{};
+                EmuPso* preJob=nullptr;
                 {
                     std::unique_lock<std::mutex> lk(g_buildMu);
-                    g_buildCv.wait(lk, [] { return !g_buildQueue.empty(); });
-                    job = g_buildQueue.front();
-                    g_buildQueue.pop_front();
+                    g_buildCv.wait(lk, [] { return !g_buildQueue.empty() || !g_preQueue.empty(); });
+                    if(g_buildQueue.empty()){
+                        preJob=g_preQueue.front();g_preQueue.pop_front();
+                    }else{
+                        job = g_buildQueue.front();
+                        g_buildQueue.pop_front();
+                    }
                 }
+                if(preJob){LatePre(preJob);continue;}
                 ULONGLONG t0 = GetTickCount64();
                 bool ok = job.second ? LateCorner(job.first) : LateEmu(job.first);
                 ULONGLONG ms = GetTickCount64() - t0;
@@ -1840,13 +2048,19 @@ static void BuildLater(EmuPso* e, bool corner) {
     });
     {
         std::lock_guard<std::mutex> lk(g_buildMu);
-        g_buildQueue.emplace_back(e, corner);
+        if(pre)g_preQueue.push_back(e);
+        else g_buildQueue.emplace_back(e, corner);
     }
     g_buildCv.notify_one();
 }
 
 // Whether e draws as corners now. Not yet: a build is asked of the builder thread, again every 2 s while the
 // conversion is not there.
+// Never block a draw waiting for an optional optimization.
+static void RequestPre(EmuPso* e){
+    if(!e->prePrefix.empty() && !e->preQueued.load(std::memory_order_relaxed) &&
+       !e->preQueued.exchange(true,std::memory_order_relaxed))BuildLater(e,false,true);
+}
 static bool CornerReady(EmuPso* e) {
     if (e->cornerReady.load(std::memory_order_acquire)) return true;
     if (!g_corner.load(std::memory_order_relaxed) || e->cornerNo.load(std::memory_order_relaxed)) return false;
@@ -2047,7 +2261,9 @@ static UINT PsoClassOf(const StreamView& sv, bool ps) {
     return c;
 }
 
+static void SceneReport();
 static void ClsLog() {
+    SceneReport();
     static const char* kFunc[16] = {"?", "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal",
                                     "always", "?", "?", "?", "?", "?", "?", "?"};
     static const char* kCull[4] = {"?", "none", "front", "back"};
@@ -2336,6 +2552,16 @@ struct BindState {
 
 // One ID surface on the same graphics queue as the proxy's shared scratch.
 // Each visibility segment clears its rectangle once and restores PIXEL_SHADER_RESOURCE.
+#include "scenePack.h"
+#include "waveGate.h"
+#include "waveMapRange.h"
+#include "waveMaskScatter.h"
+#include "waveFusedScatter.h"
+#include "waveDirectOffsets.h"
+#include "waveDirectScatter.h"
+#include "waveLocalScatter.h"
+#include "waveDynamicOffsets.h"
+#include "waveDynamicScatter.h"
 #include "bins.h"
 #include "cull4/runtime.h"
 static MeshletFilter meshlet;
@@ -2395,6 +2621,7 @@ extern "C" UINT WINAPI MeshemuVisibility(ID3D12DescriptorHeap* heap, UINT index)
         meshletReady=meshlet.init(dev);
         Log("Meshlet filter %s threshold=%u",meshletReady.load()?"ready":"off/fallback",meshlet.threshold);
         realMaterials.ready=realMaterials.init(dev);
+        wideMaterialReady.store(realMaterials.ready && realMaterials.prepareWide);
         Log("Compute materials %s threshold=%u",realMaterials.ready?"ready":"off/fallback",MaterialSetting());
         Log("PreCorner indirect: %s",bins.indirect?"ready":"fallback");
         Log("World texture/depth bins: %s",bins.ready?"ready":"fallback");
@@ -2406,7 +2633,7 @@ extern "C" UINT WINAPI MeshemuVisibility(ID3D12DescriptorHeap* heap, UINT index)
 }
 
 struct ClState {
-    bool visBound=false,visTargetsValid=false;
+    bool visBound=false,visTargetsValid=false,shadowBound=false;
     UINT visTargetCount=0;
     ID3D12DescriptorHeap* visRT=nullptr;
     ID3D12DescriptorHeap* visDS=nullptr;
@@ -2419,7 +2646,7 @@ struct ClState {
     // plus the original GPU argument/count range. Retain capacity across resets.
     struct SceneRecord {
         EmuPso* e; ID3D12CommandSignature* sig; ID3D12Resource *args,*count;
-        UINT64 off,co; UINT groups,slot,limit; int label; std::vector<RootArg> roots;
+        UINT64 off,co; UINT groups,slot,limit,countBase; int label; std::vector<RootArg> roots;
     };
     std::vector<SceneRecord> scene; UINT nscene=0,sceneSlots=0; bool sceneCutout=false;
     // The corner pipeline bound in place of pso (null: pso itself is). Nothing but a mesh draw reads the
@@ -2479,10 +2706,13 @@ struct ClState {
         gpPend.clear();
         vpW = vpH = 0;
     }
-    bool visibilityBlocked=false;
+    bool visibilityBlocked=false,insideRenderPass=false;
+    UINT blockingQueries=0;
+    void updateVisibilityBlock(){visibilityBlocked=insideRenderPass || blockingQueries!=0;}
     void reset(ID3D12PipelineState* p) {
         nscene=sceneSlots=0;
-        visibilityBlocked=visBound=visTargetsValid=false;
+        blockingQueries=0;insideRenderPass=false;visTargetCount=0;
+        visibilityBlocked=visBound=visTargetsValid=shadowBound=false;
         pso = p;
         cornerBound = nullptr;
         cornerTopo = false;
@@ -2979,7 +3209,7 @@ static bool CostRouting(){
     }();
     return enabled;
 }
-static constexpr uint8_t kRouteSample=254;
+static constexpr uint8_t kRouteSample=254,kMaterialSample=253;
 static const UINT kGpN = 1u << 21;         // timestamps in the ring (a multiple of kGpBlock)
 static UINT kGpBlock = 256;          // timestamps a command list takes at a time
 constexpr UINT kGpMaxLabels = 1u << 17; // labels with per-label details
@@ -3046,6 +3276,16 @@ static void GpReport(UINT64 upto, UINT64 cur, double wall) {
         double us = (double)(t1 - t0) / g_gp.ticksPerUs;
         if (us > 2e6) continue;
         GpRec r = g_gp.rec[sl / 2];
+        if(r.kind==kMaterialSample){
+            if(r.label>=0 && unsigned(r.label)<route::capacity*4){
+                auto& model=route::materials[r.label/4];
+                unsigned path=r.label%4;
+                if((path==route::Corner || path==route::Visibility) && model.update(path,us,true))
+                    LOG_N(128,"Material cost slot=%d winner=%s raster=%.2fus compute=%.2fus",
+                        r.label/4,model.winner.load()==route::Visibility?"compute":"raster",model.us[0],model.us[2]);
+            }
+            continue;
+        }
         if(r.kind==kRouteSample) {
             if(r.label>=0 && unsigned(r.label)<route::capacity*4){
                 auto& model=route::table[r.label/4];
@@ -3162,7 +3402,7 @@ static void GpThread() {
 
 static void GpInit(List* list) {
     std::call_once(g_gp.once, [list] {
-        if (!g_gpWanted.load() && !CostRouting()) return;
+        if (quietProxy || (!g_gpWanted.load() && !CostRouting() && !MaterialCost())) return;
         if(!g_gpWanted.load()) kGpBlock=16;
         ID3D12Device* d = nullptr;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&d)))) return;
@@ -3191,7 +3431,7 @@ static void GpInit(List* list) {
                 g_gp.lblCopyRes = LabelIndex("copy resource");
                 g_gp.lblBatch = LabelIndex("mesh batch draws");
             }
-            Log("GPU route cost sampling=%d full profiling=%d",int(CostRouting()),int(g_gpWanted.load()));
+            Log("GPU route cost sampling=%d material sampling=%d full profiling=%d",int(CostRouting()),int(MaterialCost()),int(g_gpWanted.load()));
             g_gp.on = true;
             std::thread(GpThread).detach();
             Log("gpuprof: enabled (timestamp frequency %llu Hz, %u timestamps)", (unsigned long long)freq, kGpN);
@@ -3214,7 +3454,7 @@ static void GpFlush(List* self, ClState* s) {
 
 static UINT GpBegin(List* self, ClState* s, int label, uint8_t kind, bool force = false) {
     if (!g_gp.on.load(std::memory_order_relaxed) || (t_inEmu && !force) ||
-        (kind!=kRouteSample && !g_gpWanted.load(std::memory_order_relaxed))) return ~0u;
+        (kind!=kRouteSample && kind!=kMaterialSample && !g_gpWanted.load(std::memory_order_relaxed))) return ~0u;
     D3D12_COMMAND_LIST_TYPE t = self->GetType();
     if (t != D3D12_COMMAND_LIST_TYPE_DIRECT && t != D3D12_COMMAND_LIST_TYPE_COMPUTE) return ~0u;
     if (!s->gpHave || s->gpUsed + 2 > kGpBlock) {
@@ -3527,8 +3767,9 @@ static void STDMETHODCALLTYPE VisibilityTargets(List* l,UINT count,const D3D12_C
     FlushIfPending(l,46);
     auto s=Cl(l);
     s->visTargetsValid=false;
+    s->shadowBound=!count && ds && ds->ptr;
     auto& v=visibilitySurface;
-    if(v.heap.load() && v.shadow && count==0 && ds && ds->ptr && !s->visibilityBlocked){
+    if(v.heap.load() && v.shadow && count==0 && ds && ds->ptr && !s->insideRenderPass){
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=1;
         if(!s->visDS)v.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&s->visDS));
@@ -3537,7 +3778,7 @@ static void STDMETHODCALLTYPE VisibilityTargets(List* l,UINT count,const D3D12_C
             s->visTargetCount=0;s->visTargetsValid=true;
         }
     }
-    if(v.heap.load() && (count==3||count==6) && ds && ds->ptr && rt && !s->visibilityBlocked){
+    if(v.heap.load() && (count==3||count==6) && ds && ds->ptr && rt && !s->insideRenderPass){
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=6;
         if(!s->visRT)v.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&s->visRT));
@@ -3784,9 +4025,36 @@ extern "C" void* FlushAndOrig(List* self, int slot) {
             if (slot >= 0 && slot < kFlushReasons) g_flushBy[slot].fetch_add(1, std::memory_order_relaxed);
             FlushBatch(self, s);
         }
-        if(slot==52||slot==68)s->visibilityBlocked=true;
+        // CommandList4 Begin/EndRenderPass. The previous OM targets are stale
+        // after a render pass, so wait for an explicit new OMSetRenderTargets.
+        if(slot==68 || slot==69){
+            s->insideRenderPass=slot==68;
+            s->visTargetsValid=s->shadowBound=false;s->visTargetCount=0;
+            s->updateVisibilityBlock();
+        }
     }
     return OrigFor(t_gen[slot], self);
+}
+
+// The title's pipeline-statistics queries are emulated in list.rs. In the
+// diagnostic build only the host visibility sampler emits this native type.
+// Keep the two boundaries but do not change the route being sampled.
+static bool BlocksVisibility(D3D12_QUERY_TYPE type){
+    static const bool sampling=[](){
+        char value[8]={};
+        return GetEnvironmentVariableA("LARP_VISIBILITY_DIAG",value,8)==1 && value[0]=='1';
+    }();
+    return type!=D3D12_QUERY_TYPE_TIMESTAMP &&
+           !(sampling && type==D3D12_QUERY_TYPE_PIPELINE_STATISTICS);
+}
+static void STDMETHODCALLTYPE Hk_ClBeginQuery(List* self, ID3D12QueryHeap* h, D3D12_QUERY_TYPE type, UINT idx) {
+    if (!t_inEmu) {
+        FlushIfPending(self, 52);
+        if(BlocksVisibility(type)){
+            auto s=Cl(self);++s->blockingQueries;s->updateVisibilityBlock();
+        }
+    }
+    ORIG(t_clBeginQuery, self, decltype(&Hk_ClBeginQuery))(self,h,type,idx);
 }
 
 static void STDMETHODCALLTYPE Hk_ClEndQuery(List* self, ID3D12QueryHeap* h, D3D12_QUERY_TYPE type, UINT idx) {
@@ -3795,6 +4063,11 @@ static void STDMETHODCALLTYPE Hk_ClEndQuery(List* self, ID3D12QueryHeap* h, D3D1
     }
     if (type != D3D12_QUERY_TYPE_TIMESTAMP) FlushIfPending(self, kClEndQuery);  // occlusion etc. must see the draws
     ORIG(t_clEndQuery, self, decltype(&Hk_ClEndQuery))(self, h, type, idx);
+    if(!t_inEmu && BlocksVisibility(type)){
+        auto s=Cl(self);
+        if(s->blockingQueries)--s->blockingQueries;
+        s->updateVisibilityBlock();
+    }
 }
 
 // One direct DispatchMesh, batched: its compute passes now, its draws when the batch is flushed.
@@ -3866,7 +4139,8 @@ static void STDMETHODCALLTYPE Hk_ClDispatchMesh(List* self, UINT x, UINT y, UINT
         CornerReady(e)) {
         // One step: three vertices a primitive slot, one instance a group (the game's dispatches are x only).
         if (!x) return;
-        if((e->sceneMat || e->cutoutBatch) && QueueScene(self,s,e,x,nullptr,1,nullptr,0,nullptr,0)){
+        if(x>=32)RequestPre(e);
+        if((e->sceneMat || e->cutoutBatch || (s->shadowBound && e->cls==0x1864)) && QueueScene(self,s,e,x,nullptr,1,nullptr,0,nullptr,0)){
             CornerCount(g_cornerDirect);ClsCount(e,0);return;
         }
         FlushIfPending(self, 59);
@@ -4019,9 +4293,10 @@ static void STDMETHODCALLTYPE Hk_ClExecuteIndirect(List* self, ID3D12CommandSign
         }
     }
     if(mesh && !LiveTag(sig,meshSigTag,stride)){mesh=false; ++staleSig;}
-    if(!mesh && !t_inEmu && sig && args && maxCount && maxCount<=64 && SceneEnabled() && g_corner.load(std::memory_order_relaxed)){
+    if(!mesh && !t_inEmu && sig && args && maxCount && SceneEnabled() && g_corner.load(std::memory_order_relaxed)){
         auto s=Cl(self);auto e=CurEmu(s);
-        if(e && !s->skip && !s->depthOnly && CornerReady(e) && (e->sceneMat || e->cutoutBatch) && QueueScene(self,s,e,0,sig,maxCount,args,argsOff,count,countOff)){
+        if(e && !s->skip && !s->depthOnly && e->cornerReady.load(std::memory_order_acquire))RequestPre(e);
+        if(e && !s->skip && (!s->depthOnly || (s->shadowBound && !ShadowSkip(s))) && CornerReady(e) && (e->sceneMat || e->cutoutBatch || (maxCount<=sceneLimit && e->preRs)) && QueueSceneRange(self,s,e,sig,maxCount,args,argsOff,count,countOff)){
             CornerCount(g_cornerIndirect);ClsCount(e,1);return;
         }
     }
@@ -4109,7 +4384,7 @@ static void HookCommandList(void* obj) {
     if (g_batch.load()) {
         // Every method that is not a root argument, pipeline, IA or DispatchMesh call (those are hooked above
         // and batch-aware) flushes the pending draws first. Markers (56-58) are left alone.
-        static const int kGen[] = {18, 19, 27, 44, 45, 47, 48, 49, 50, 51, 52, 54, 55,
+        static const int kGen[] = {18, 19, 27, 44, 45, 47, 48, 49, 50, 51, 54, 55,
                                    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78};
         int maxSlot = 80;  // ID3D12GraphicsCommandList6
         IUnknown* q = nullptr;
@@ -4122,6 +4397,7 @@ static void HookCommandList(void* obj) {
         for (int k = 80; k < maxSlot; k++) HookSlot(t_gen[k], l, k, GenHookTable[k]);
         HookSlot(visHeaps,l,28,(void*)&VisibilityHeaps);
         HookSlot(visTargets,l,46,(void*)&VisibilityTargets);
+        HookSlot(t_clBeginQuery, l, 52, (void*)&Hk_ClBeginQuery);
         HookSlot(t_clEndQuery, l, kClEndQuery, (void*)&Hk_ClEndQuery);
         HookSlot(t_clRSSetScissorRects, l, kClRSSetScissorRects, (void*)&Hk_ClRSSetScissorRects);
         HookSlot(t_clOMSetBlendFactor, l, kClOMSetBlendFactor, (void*)&Hk_ClOMSetBlendFactor);
@@ -4235,7 +4511,7 @@ static void HookDevice(void* obj) {
         d->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3));
         g_bary = o3.BarycentricsSupported ? 1 : 0;
         char measure[8]={};
-        g_gpWanted = (GetEnvironmentVariableA("LARP_GPU_PHASES",measure,8)==1 && measure[0]==49) || GetFileAttributesW((g_dir + L"gpuprof.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+        g_gpWanted = !quietProxy && ((GetEnvironmentVariableA("LARP_GPU_PHASES",measure,8)==1 && measure[0]==49) || GetFileAttributesW((g_dir + L"gpuprof.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
         std::call_once(g_skipOnce, LoadSkipList);
         Log("GPU: shader model %x, native 16-bit ops %d, barycentrics %d, raytracing tier %x, VRS tier %d",
             sm.HighestShaderModel, o4.Native16BitShaderOpsSupported, o3.BarycentricsSupported, o5.RaytracingTier,
@@ -4281,7 +4557,7 @@ static void Init(HMODULE self) {
     CreateDirectoryW(dir.c_str(), nullptr);
     CreateDirectoryW((dir + L"dump").c_str(), nullptr);
     CreateDirectoryW((dir + L"cache").c_str(), nullptr);
-    g_log = _wfsopen((dir + L"meshemu.log").c_str(), L"w", _SH_DENYWR);
+    if(!quietProxy) g_log = _wfsopen((dir + L"meshemu.log").c_str(), L"w", _SH_DENYWR);
 
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);

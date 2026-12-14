@@ -2687,6 +2687,13 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // The title consumes its depth pyramid and meshlet counts before the
+    // indirect draws. Schedule producers ahead of speculative material PSOs.
+    let priority = if priority != REQUESTED && p.shaders.iter().any(|s| s.cull) {
+        REQUESTED
+    } else {
+        priority
+    };
     if let Some(new) = queue.push(p, priority) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;

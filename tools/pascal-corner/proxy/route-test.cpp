@@ -14,6 +14,21 @@ int main(){
         auto best=choose(key,mask,Corner);
         assert(best.path==((mask&4)?Visibility:(mask&2)?Hybrid:Corner));
     }
+    Model material;material.id=bit(Corner)|bit(Visibility);
+    material.winner=Corner;
+    for(unsigned i=0;i<minSamples;i++){
+        assert(!material.update(Corner,20,true));
+        assert(material.update(Visibility,10,true)==(i+1==minSamples));
+    }
+    assert(material.winner==Visibility);
+    for(int i=0;i<128;i++)material.update(Visibility,20,true);
+    assert(material.winner==Corner);
+    auto h=mix(901,142);
+    for(unsigned i=0;i<2048;i++){
+        auto c=choose(h,bit(Corner)|bit(Visibility),Corner,true);
+        if(c.sample<0)assert(c.path==Corner);
+        else materials[c.sample/4].update(c.path,c.path==Corner?10:50,true);
+    }
     Model m; m.id=7;
     for(int i=0;i<20;i++){m.update(0,10);m.update(1,9.8);m.update(2,11);}
     assert(m.winner==Corner);

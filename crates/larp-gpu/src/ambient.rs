@@ -700,9 +700,7 @@ float3 seen(int2 p, float2 size) {
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
-[RootSignature(RS)]
-[numthreads(8, 4, 1)]
-void keep(uint3 at : SV_DispatchThreadID) {
+float3 update_cell(uint3 at) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
@@ -726,13 +724,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
     float3 now = sum / 25.0;
     float4 was = cells[at.y * CX + at.x];
     bool held = was.a > 0.0 && !any(isnan(was.rgb)) && !any(isinf(was.rgb));
-    cells[at.y * CX + at.x] = float4(held ? lerp(now, max(was.rgb, 0.0), saturate(calm)) : now, 1.0);
+    float3 result = held ? lerp(now, max(was.rgb, 0.0), saturate(calm)) : now;
+    cells[at.y * CX + at.x] = float4(result, 1.0);
+    return result;
 }
-[RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+void commit_mean(float3 sum) {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     float rate = follow;
@@ -742,6 +738,32 @@ void mean() {
 #endif
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void keep(uint3 at : SV_DispatchThreadID) { update_cell(at); }
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void mean() {
+    float3 sum = 0;
+    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    commit_mean(sum);
+}
+#ifdef FUSED_KEEP
+// One group owns the entire grid. No cross-group spin or dependence on wave size.
+groupshared float3 updated[CELLS];
+[RootSignature(RS)]
+[numthreads(768, 1, 1)]
+void keep_mean(uint lane : SV_GroupIndex) {
+    [loop] for (uint i = lane; i < CELLS; i += 768)
+        updated[i] = update_cell(uint3(i % CX, i / CX, 0));
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0) {
+        float3 sum = 0;
+        [loop] for (uint j = 0; j < CELLS; ++j) sum += updated[j];
+        commit_mean(sum);
+    }
+}
+#endif
 #endif
 
 #ifdef PLACE
@@ -764,6 +786,10 @@ void place(uint3 at : SV_DispatchThreadID) {
 #define TILE 256
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
+#ifdef POINT_DEPTH
+// The gather loop already synchronizes all 128 threads before the first tile.
+groupshared float grid_z[128];
+#endif
 [RootSignature(RS)]
 [numthreads(16, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
@@ -771,6 +797,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     float2 size = float2(width, height);
     uint2 q = min(at.xy, uint2(PX - 1, PY - 1));
     float3 p = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size);
+#ifdef POINT_DEPTH
+    grid_z[li] = p.z;
+#endif
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -778,7 +807,15 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
         for (uint k = li; k < TILE; k += 128) {
+#ifdef FUSED_PLACE
+            // Reconstruct from the same immutable depth SRV inside the tile.
+            uint cell = base + k;
+            float2 xy = float2(cell % CX, cell / CX);
+            float3 pos = seen(int2((xy + 0.5) * size / float2(CX, CY)), size);
+            tile_at[k] = float4(pos, pos.z * pos.z);
+#else
             tile_at[k] = cells[CELLS + 1 + base + k];
+#endif
             tile_light[k] = cells[base + k].rgb;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -807,6 +844,13 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+#ifdef POINT_DEPTH
+    // Each aligned quad has one writer. PX and PY are even, including the last tile.
+    if (((at.x | at.y) & 1) == 0) {
+        uint block = (at.y >> 1) * (PX / 2) + (at.x >> 1);
+        points[3 * PX * PY + block] = float4(grid_z[li], grid_z[li+1], grid_z[li+16], grid_z[li+17]);
+    }
+#endif
 }
 #endif
 
@@ -878,7 +922,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+#ifdef POINT_DEPTH
+        uint block = (q.y >> 1) * (PX / 2) + (q.x >> 1);
+        float z = points[3 * PX * PY + block][(q.x & 1) + 2 * (q.y & 1)];
+#else
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+#endif
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -1012,7 +1061,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+#ifdef POINT_DEPTH
+        uint block = (q.y >> 1) * (PX / 2) + (q.x >> 1);
+        float z = points[3 * PX * PY + block][(q.x & 1) + 2 * (q.y & 1)];
+#else
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+#endif
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * PX + q.x) * 3;
@@ -1106,6 +1160,8 @@ struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    keep_mean: Option<ID3D12PipelineState>,
+    place_gather: Option<ID3D12PipelineState>,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
@@ -1123,12 +1179,14 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let point_depth = std::env::var("LARP_POINT_DEPTH").is_ok_and(|v| v == "1");
+    let depth_define = if point_depth { "#define POINT_DEPTH 1\n" } else { "" };
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let contact = if std::env::var("LARP_PASCAL_CONTACT").is_ok_and(|v| v == "1") { "#define PASCAL_CONTACT 1\n" } else { "" };
         let preset = if std::env::var("LARP_NOMESH085_LIGHT").is_ok_and(|v| v == "1") {
             "#define NOMESH085 1\n"
         } else { "" };
-        let code = crate::host::compile(&format!("{preset}{contact}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{preset}{contact}{depth_define}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1146,6 +1204,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    // Independent opt-ins. Keep the two original pipelines if FXC or the driver declines.
+    let fusion = std::env::var("LARP_LIGHT_FUSION").ok()
+        .and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 3).unwrap_or(0);
+    let mut optional = |bit: u8, part: &str, entry| {
+        if fusion & bit == 0 { return None; }
+        pipeline(part, entry).inspect_err(|e| tracing::warn!(error = %e, bit, "lighting fusion unavailable")).ok()
+    };
+    let keep_mean = optional(1, "KEEP\n#define FUSED_KEEP", s!("keep_mean"));
+    let place_gather = optional(2, "GATHER\n#define FUSED_PLACE", s!("gather"));
+    if fusion != 0 {
+        tracing::info!(keep_mean = keep_mean.is_some(), place_gather = place_gather.is_some(), "lighting fusion");
+    }
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1157,6 +1227,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         root: root.ok_or_else(windows::core::Error::empty)?,
         keep,
         mean,
+        keep_mean,
+        place_gather,
         place,
         gather,
         raise,
@@ -1164,7 +1236,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         reflect,
         bound,
         cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        points: made(POINT_BYTES + if point_depth { 80 * 45 * 16 } else { 0 })?,
     })
 }
 
@@ -1677,17 +1749,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather_points = || {
+            if let Some(fused) = &pass.place_gather {
+                run(fused, 10, 12, 1);
+            } else {
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 10, 12, 1);
+            }
+        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                if let Some(fused) = &pass.keep_mean {
+                    run(fused, 1, 1, 1);
+                } else {
+                    run(&pass.keep, 8, 9, 1);
+                    run(&pass.mean, 1, 1, 1);
+                }
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 10, 12, 1);
+                    gather_points();
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
@@ -1700,8 +1783,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // surfaces, of the same picture's depth, and a second place
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 10, 12, 1);
+                    gather_points();
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);

@@ -55,6 +55,12 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || n == "CS_ComputeTerrainVisibility"
+        || n.starts_with("CS_CullWaterPatches")
+        || n == "CS_DistanceWindowEmissivesCulling"
+        || n == "CS_HorizonVehicleLightCulling"
+        || n == "CS_HorizonVehicleLightOcclusionCulling"
+        || n == "PS_Prepass_StencilCulling"
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
@@ -92,6 +98,10 @@ mod tests {
         for n in [
             "g:CS_InitDepthPyramid3x3_0123abcd",
             "CS_DepthPyramid4",
+            "CS_ComputeTerrainVisibility_1d8ad061",
+            "CS_CullWaterPatchesUsingCalmingInfo_225903e1",
+            "CS_HorizonVehicleLightOcclusionCulling_5f6d6b75",
+            "PS_Prepass_StencilCulling_b075baf4",
             "PS_DownsampleMinDepth",
             "CS_InitBatchCullDispatchArgs",
             "CS_BatchCullInitArgs",

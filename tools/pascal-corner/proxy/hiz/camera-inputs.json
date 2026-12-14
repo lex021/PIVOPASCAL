@@ -1,0 +1,201 @@
+{
+  "662066070a554a06": {
+    "name": "CS_Prop_BatchCull_ImposterOnly_c47eb2b0",
+    "sha": "9a5a09fddc97fe2ad923d68cf2e7be895a880654e02b6fc6b41bc68365945069",
+    "tests": [
+      "%hz1637 = fcmp oge float %hz1495, %hz1636",
+      "%hz1824 = fcmp oge float %hz1820, %hz1823"
+    ]
+  },
+  "17af15c4015cb4b6": {
+    "name": "CS_Prop_BatchCull_c47eb2b0",
+    "sha": "38a070ed1c6b6fec8e4d2b3e01a6d8a3ae572d585b89f38f350113c18d5960e7",
+    "tests": [
+      "%hz1758 = fcmp oge float %hz1616, %hz1757",
+      "%hz1946 = fcmp oge float %hz1942, %hz1945",
+      "%hz2935 = fcmp oge float %hz2808, %hz2934"
+    ]
+  },
+  "e7ba950e6f1e07a1": {
+    "name": "CS_Prop_BatchCull_ValidateInstInv_c47eb2b0",
+    "sha": "445bdc308fc413ec65f455ec7e74c23167023b194dc0d8da166a085331c78109",
+    "tests": [
+      "%hz1797 = fcmp oge float %hz1655, %hz1796",
+      "%hz1985 = fcmp oge float %hz1981, %hz1984",
+      "%hz2988 = fcmp oge float %hz2861, %hz2987"
+    ]
+  },
+  "89d08e561897d4e5": {
+    "name": "CS_Tree_BatchCull_ImposterOnly_c47eb2b0",
+    "sha": "bc6924b422bd056f2d8004923f38d1b4c40d969928f2b9fbf9d011a05d79b3cc",
+    "tests": [
+      "%hz2155 = fcmp oge float %hz2007, %hz2153",
+      "%hz2355 = fcmp oge float %hz2350, %hz2354",
+      "%hz3406 = fcmp oge float %hz3279, %hz3405"
+    ]
+  },
+  "904e1f56f1746c7a": {
+    "name": "CS_Prop_BatchCull_ValidateInst_c47eb2b0",
+    "sha": "2d59183403ac0250081718c1af2e614c14b29050183a69f78eb01baed2946761",
+    "tests": [
+      "%hz1797 = fcmp oge float %hz1655, %hz1796",
+      "%hz1985 = fcmp oge float %hz1981, %hz1984",
+      "%hz2988 = fcmp oge float %hz2861, %hz2987"
+    ]
+  },
+  "55679a0547649d0b": {
+    "name": "CS_Tree_BatchCull_c47eb2b0",
+    "sha": "5986803fba467af83a651fe02a1325932fa407378aa16d05d4a48fcab5dc4731",
+    "tests": [
+      "%hz2157 = fcmp oge float %hz2009, %hz2155",
+      "%hz2357 = fcmp oge float %hz2352, %hz2356",
+      "%hz3410 = fcmp oge float %hz3283, %hz3409"
+    ]
+  },
+  "7c9a6a83826cdfac": {
+    "name": "CS_Tree_BatchCull_ValidateInst_c47eb2b0",
+    "sha": "dc01a6dd7fc09efec4db0b71e391936c6ffb72e27de393078810ebf234311d97",
+    "tests": [
+      "%hz2163 = fcmp oge float %hz2015, %hz2162",
+      "%hz2355 = fcmp oge float %hz2350, %hz2354",
+      "%hz3452 = fcmp oge float %hz3325, %hz3451"
+    ]
+  },
+  "2b4d837bac705f57": {
+    "name": "CS_Grass_BatchCull_ImposterOnly_c47eb2b0",
+    "sha": "10065f6ef9e2a4900355ecd9fc5c511fe165f383073934fb940ba0015ef87042",
+    "tests": [
+      "%hz1634 = fcmp oge float %hz1492, %hz1633",
+      "%hz1821 = fcmp oge float %hz1817, %hz1820"
+    ]
+  },
+  "21f7ad7863620328": {
+    "name": "CS_Tree_BatchCull_ValidateInstInv_c47eb2b0",
+    "sha": "7c39d1e062758f57457c2a5a149702a4a55a50819741e1b3f3576beaee94407e",
+    "tests": [
+      "%hz2163 = fcmp oge float %hz2015, %hz2162",
+      "%hz2355 = fcmp oge float %hz2350, %hz2354",
+      "%hz3452 = fcmp oge float %hz3325, %hz3451"
+    ]
+  },
+  "9209777e8face9dd": {
+    "name": "CS_Grass_BatchCull_c47eb2b0",
+    "sha": "4f795dda392aef5b22a5eb9a57ca59b1252c2dc965c9ec0c0c351d702ae82cff",
+    "tests": [
+      "%hz1601 = fcmp oge float %hz1459, %hz1600",
+      "%hz1788 = fcmp oge float %hz1784, %hz1787",
+      "%hz2776 = fcmp oge float %hz2649, %hz2775"
+    ]
+  },
+  "88a12330273d9aa5": {
+    "name": "CS_Grass_BatchCull_ValidateInst_c47eb2b0",
+    "sha": "3ebd7b46358e0dd3186fc8302d1838f01ad8f97aa17f93c6ba29835a69f24bc3",
+    "tests": [
+      "%hz1641 = fcmp oge float %hz1499, %hz1640",
+      "%hz1828 = fcmp oge float %hz1824, %hz1827",
+      "%hz2830 = fcmp oge float %hz2703, %hz2829"
+    ]
+  },
+  "07139fa076867d69": {
+    "name": "CS_Grass_BatchCull_ValidateInstInv_c47eb2b0",
+    "sha": "5bf3d5b917c33fe0b560549874c16878492396ddd7250c8bd81461e755787a81",
+    "tests": [
+      "%hz1641 = fcmp oge float %hz1499, %hz1640",
+      "%hz1828 = fcmp oge float %hz1824, %hz1827",
+      "%hz2830 = fcmp oge float %hz2703, %hz2829"
+    ]
+  },
+  "1c4b3c0547e3e6fa": {
+    "name": "CS_Slod_BatchCull_c47eb2b0",
+    "sha": "11206d21eae9b1f5a558eaf16d613235a44f62c9f21a9a8797e66d50cb273164",
+    "tests": [
+      "%hz1711 = fcmp oge float %hz1564, %hz1710",
+      "%hz1898 = fcmp oge float %hz1894, %hz1897",
+      "%hz2915 = fcmp oge float %hz2911, %hz2914",
+      "%hz3072 = fcmp oge float %hz2948, %hz3071"
+    ]
+  },
+  "651c3e09492461e5": {
+    "name": "CS_Slod_BatchCull_ImposterOnly_c47eb2b0",
+    "sha": "61de437a0c642c860992af6a5bd66cd83d41829a10d9b1242989c9f804f7d350",
+    "tests": [
+      "%hz1741 = fcmp oge float %hz1593, %hz1740",
+      "%hz1928 = fcmp oge float %hz1924, %hz1927",
+      "%hz2887 = fcmp oge float %hz2883, %hz2886",
+      "%hz3049 = fcmp oge float %hz2925, %hz3048"
+    ]
+  },
+  "a80875c42562d595": {
+    "name": "CS_Slod_BatchCull_ValidateInst_c47eb2b0",
+    "sha": "44606e5d22f90ba346e306b198b527b19e15959753fe73bf1827eda02c044d54",
+    "tests": [
+      "%hz1753 = fcmp oge float %hz1605, %hz1752",
+      "%hz1940 = fcmp oge float %hz1936, %hz1939",
+      "%hz3131 = fcmp oge float %hz3130, %hz3129"
+    ]
+  },
+  "67988243e32ad516": {
+    "name": "CS_Slod_BatchCull_ValidateInstInv_c47eb2b0",
+    "sha": "a92cdd9a2485313a4cdf159cfacbb69b34232e57eb5b40220fca0db85830b55d",
+    "tests": [
+      "%hz1753 = fcmp oge float %hz1605, %hz1752",
+      "%hz1940 = fcmp oge float %hz1936, %hz1939",
+      "%hz3131 = fcmp oge float %hz3130, %hz3129"
+    ]
+  },
+  "c82b690ff676472a": {
+    "name": "CS_Simple_BatchCull_ImposterOnly_c47eb2b0",
+    "sha": "58ef0c536d4dc47a34cd4ac225347c11c4d59dcb8ebf7c430132b2cecb61d7da",
+    "tests": [
+      "%hz1589 = fcmp oge float %hz1447, %hz1588",
+      "%hz1776 = fcmp oge float %hz1772, %hz1775"
+    ]
+  },
+  "42f717f1b4d18e94": {
+    "name": "CS_Simple_BatchCull_c47eb2b0",
+    "sha": "bbc2f08db7930fa4963a41ab4de18d45cd6ccd95bf1cd58ddfb319e4afc979d0",
+    "tests": [
+      "%hz1596 = fcmp oge float %hz1454, %hz1595",
+      "%hz1783 = fcmp oge float %hz1779, %hz1782",
+      "%hz2785 = fcmp oge float %hz2658, %hz2784"
+    ]
+  },
+  "642c992aea44f66d": {
+    "name": "CS_Simple_BatchCull_ValidateInstInv_c47eb2b0",
+    "sha": "f85eb9140f526948ef4c3e4bdef680d47442097b1629c89706ba03f2dbd15828",
+    "tests": [
+      "%hz1596 = fcmp oge float %hz1454, %hz1595",
+      "%hz1783 = fcmp oge float %hz1779, %hz1782",
+      "%hz2785 = fcmp oge float %hz2658, %hz2784"
+    ]
+  },
+  "ed69c79e3b511b2d": {
+    "name": "CS_Simple_BatchCull_ValidateInst_c47eb2b0",
+    "sha": "b19272a5a8bf5ecdf9382e205602ecf7b16b7e9fdafa0ce12b1d1bc58b7cd295",
+    "tests": [
+      "%hz1596 = fcmp oge float %hz1454, %hz1595",
+      "%hz1783 = fcmp oge float %hz1779, %hz1782",
+      "%hz2785 = fcmp oge float %hz2658, %hz2784"
+    ]
+  },
+  "fc5e66f8f873d3bb": {
+    "name": "CS_BatchCullMeshlets_Prev_445ed429",
+    "sha": "8c662cd49771b17292bee76d57e69b1d589149ef5cab552bf264d6ab05d47cac",
+    "tests": [
+      "%v2952 = fcmp oge float %v2316, %v2951",
+      "%v3827 = fcmp oge float %v3191, %v3826",
+      "%v5013 = fcmp oge float %v4377, %v5012",
+      "%v5893 = fcmp oge float %v5257, %v5892"
+    ]
+  },
+  "3b471c122be79b3e": {
+    "name": "CS_BatchCullMeshlets_445ed429",
+    "sha": "8c662cd49771b17292bee76d57e69b1d589149ef5cab552bf264d6ab05d47cac",
+    "tests": [
+      "%v2952 = fcmp oge float %v2316, %v2951",
+      "%v3827 = fcmp oge float %v3191, %v3826",
+      "%v5013 = fcmp oge float %v4377, %v5012",
+      "%v5893 = fcmp oge float %v5257, %v5892"
+    ]
+  }
+}

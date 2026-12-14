@@ -3,7 +3,12 @@
     ID3D12CommandSignature *dispatch=nullptr;
     ID3D12Resource *ctrl=nullptr;
     ID3D12PipelineState* scenePack=nullptr;
-    bool indirect=false;
+    bool indirect=false,rangeGate=false,wave32=false;
+    bool kernel(ID3D12Device*d,ID3D12RootSignature*root,const void* bytes,size_t size,ID3D12PipelineState** out){
+        if(!wave32)return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd={};cd.pRootSignature=root;cd.CS={bytes,size};
+        return SUCCEEDED(d->CreateComputePipelineState(&cd,IID_PPV_ARGS(out)));
+    }
     bool initIndirect(ID3D12Device*d){
         D3D12_ROOT_PARAMETER1 p[5]={};
         p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[0].Constants={0,0,3};
@@ -21,9 +26,18 @@
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd={};cd.pRootSignature=root;cd.CS={code.data(),code.size()};
             return SUCCEEDED(d->CreateComputePipelineState(&cd,IID_PPV_ARGS(out)));
         };
-        if(!make(L"Gate",gateRS,&gate)||!make(L"DynamicOffsets",rs,&dynOffsets)||!make(L"DynamicScatter",rs,&dynScatter))return false;
-        if(SceneEnabled())make(L"ScenePack",gateRS,&scenePack);
-        if(make(L"Single",gateRS,&singleGate))make(L"LocalScatter",rs,&localScatter);
+        rangeGate=kernel(d,gateRS,kWaveGate,sizeof(kWaveGate),&gate);
+        if(!rangeGate && !make(L"Gate",gateRS,&gate))return false;
+        if(!kernel(d,rs,kWaveDynamicOffsets,sizeof(kWaveDynamicOffsets),&dynOffsets) &&
+           !make(L"DynamicOffsets",rs,&dynOffsets))return false;
+        if(!kernel(d,rs,kWaveDynamicScatter,sizeof(kWaveDynamicScatter),&dynScatter) &&
+           !make(L"DynamicScatter",rs,&dynScatter))return false;
+        if(SceneEnabled()){
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd={};
+            cd.pRootSignature=gateRS;cd.CS={kScenePack,sizeof(kScenePack)};
+            if(FAILED(d->CreateComputePipelineState(&cd,IID_PPV_ARGS(&scenePack))))scenePack=nullptr;
+        }
+        if(make(L"Single",gateRS,&singleGate) && !kernel(d,rs,kWaveLocalScatter,sizeof(kWaveLocalScatter),&localScatter))make(L"LocalScatter",rs,&localScatter);
         D3D12_INDIRECT_ARGUMENT_DESC arg={};arg.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
         D3D12_COMMAND_SIGNATURE_DESC sd={12,1,&arg,0};
         if(FAILED(d->CreateCommandSignature(&sd,nullptr,IID_PPV_ARGS(&dispatch))))return false;

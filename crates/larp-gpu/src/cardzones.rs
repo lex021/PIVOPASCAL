@@ -98,6 +98,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 pub(crate) mod export;
+pub(crate) mod visibility;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -163,6 +164,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
+    visibility::frame();
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
@@ -223,6 +225,7 @@ unsafe impl Send for Marks {}
 /// A host list's marks.
 #[derive(Default)]
 pub(crate) struct OnList {
+    visibility: visibility::Samples,
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
@@ -235,6 +238,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        self.visibility.reset();
         if !on() {
             return;
         }
@@ -343,6 +347,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    visibility::close(list);
     if !on() {
         return;
     }
@@ -743,6 +748,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
+    visibility::landed(list);
     if !on() {
         return;
     }

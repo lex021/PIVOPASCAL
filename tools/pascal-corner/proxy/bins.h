@@ -5,6 +5,8 @@ struct WorldBins {
     ID3D12PipelineState* reset=nullptr,*scan=nullptr,*mark=nullptr,*emit=nullptr;
     ID3D12CommandSignature* sig=nullptr;
     ID3D12Resource* args=nullptr,*indices=nullptr;
+    ID3D12PipelineState *fusedScatter=nullptr,*maskScatter=nullptr,*mapRange=nullptr;
+    static_assert(4210752+2048*16<=288+capacity*(16+512),"Corner mask overflow");
     bool ready=false; ID3D12PipelineState *offsets=nullptr,*scatter=nullptr;
     ID3D12PipelineState *tiles=nullptr,*slotReset=nullptr;
     ID3D12CommandSignature* tileSig=nullptr;
@@ -33,7 +35,14 @@ struct WorldBins {
             D3D12_COMMAND_SIGNATURE_DESC drawDesc={16,1,&draw,0};
             if(FAILED(d->CreateCommandSignature(&drawDesc,nullptr,IID_PPV_ARGS(&tileSig))))tileSig=nullptr;
         }
-        cs(L"Offsets",&offsets);cs(L"Scatter",&scatter);auto buffer=[&](UINT bytes,ID3D12Resource** out){
+        char setting[8]={};
+        wave32=FixedWave32(d) && !(GetEnvironmentVariableA("LARP_PRECORNER_WIDE",setting,sizeof(setting))==1 && setting[0]=='0');
+        kernel(d,rs,kWaveFusedScatter,sizeof(kWaveFusedScatter),&fusedScatter);
+        kernel(d,rs,kWaveMaskScatter,sizeof(kWaveMaskScatter),&maskScatter);
+        kernel(d,rs,kWaveMapRange,sizeof(kWaveMapRange),&mapRange);
+        if(!kernel(d,rs,kWaveDirectOffsets,sizeof(kWaveDirectOffsets),&offsets))cs(L"Offsets",&offsets);
+        if(!kernel(d,rs,kWaveDirectScatter,sizeof(kWaveDirectScatter),&scatter))cs(L"Scatter",&scatter);
+        auto buffer=[&](UINT bytes,ID3D12Resource** out){
             D3D12_HEAP_PROPERTIES heap={};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
             D3D12_RESOURCE_DESC b={};b.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
             b.Width=bytes;b.Height=b.DepthOrArraySize=b.MipLevels=b.SampleDesc.Count=1;

@@ -34,7 +34,10 @@ static void ResolveBin(List* self,ClState* s,EmuPso* e,D3D12_RECT rect,UINT grou
 
 static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups,bool probe=false){
     auto& w=bins;
-    if(!e->preRs || groups<32 || groups>2048 || s->visibilityBlocked || !w.ready || !w.offsets || !w.scatter || (groups>=512 && e->compactMaterial && s->visBound && s->visTargetsValid))return false;
+    if(!e->preRs || groups<32 || groups>65535 || s->visibilityBlocked || !w.ready || !w.offsets || !w.scatter || (groups>=512 && e->compactMaterial && s->visBound && s->visTargetsValid))return false;
+    const bool masked=!e->prePrefix.empty();
+    if(masked && !w.maskScatter)return false;
+    if(groups>2048 && (!e->mapCS || !w.mapRange || (!masked && !w.dynScatter)))return false;
     // Retain the material-ID path for dense, overlapping colour workloads.
     if(e->cutoutBatch && e->routeClass!=4 && groups*384u>=65536u &&
        s->visBound && s->visTargetsValid && s->visTargetCount==3 && s->ras.nvp==1 && s->ras.nsc==1){
@@ -43,22 +46,33 @@ static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups,bool probe=fal
            UseMaterialIDs(e->routeClass,groups*384u,UINT64(r.right-r.left)*(r.bottom-r.top))))return false;
     }
     if(probe)return true;
+    const UINT totalGroups=groups;
+    for(UINT base=0;base<totalGroups;base+=2048){
+    groups=std::min(totalGroups-base,2048u);
+    UINT data[]={groups,base?1u:0u,base,0,0,0};
     constexpr auto u=D3D12_RESOURCE_STATE_UNORDERED_ACCESS,c=D3D12_RESOURCE_STATE_COMMON;
     constexpr auto ia=D3D12_RESOURCE_STATE_INDEX_BUFFER,ind=D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     D3D12_RESOURCE_BARRIER before[]={Transition(w.args,c,u),Transition(w.indices,c,u)};Barriers(self,2,before);
+    auto sync=UavBarrier(w.args);
+    if(base){
+        CL_ORIG(t_clSetComputeRootSignature,Hk_ClSetComputeRootSignature)(self,w.rs);
+        CL_ORIG(t_clSetRoot[4],Hk_CSetCN)(self,0,6,data,0);
+        CL_ORIG(t_clSetRoot[10],Hk_CSetUav)(self,1,w.args->GetGPUVirtualAddress());
+        SetPso(self,w.mapRange);self->Dispatch((groups+63)/64,1,1);Barriers(self,1,&sync);
+    }
     BindAsCompute(self,e->preRs,s->gfx);
     CL_ORIG(t_clSetRoot[10],Hk_CSetUav)(self,e->preUav,w.args->GetGPUVirtualAddress());
     PhaseTimer t(self,s,FilterTime);
-    SetPso(self,e->preCS);self->Dispatch(groups,1,1);auto sync=UavBarrier(w.args);Barriers(self,1,&sync);
-    UINT data[]={groups,0,0,0,0,0};
+    SetPso(self,base?e->mapCS:e->preCS);self->Dispatch(groups,1,1);Barriers(self,1,&sync);
     CL_ORIG(t_clSetComputeRootSignature,Hk_ClSetComputeRootSignature)(self,w.rs);
     CL_ORIG(t_clSetRoot[4],Hk_CSetCN)(self,0,6,data,0);
     CL_ORIG(t_clSetRoot[10],Hk_CSetUav)(self,1,w.args->GetGPUVirtualAddress());
     CL_ORIG(t_clSetRoot[10],Hk_CSetUav)(self,2,w.indices->GetGPUVirtualAddress());
     t.next(PrefixTime);
-    SetPso(self,w.offsets);self->Dispatch(1,1,1);Barriers(self,1,&sync);
+    const bool fuse=masked && groups<=256 && w.fusedScatter;
+    if(!fuse){SetPso(self,w.offsets);self->Dispatch(1,1,1);Barriers(self,1,&sync);}
     t.next(ScatterTime);
-    SetPso(self,w.scatter);self->Dispatch(groups,1,1);
+    SetPso(self,fuse?w.fusedScatter:masked?w.maskScatter:(base?w.dynScatter:w.scatter));self->Dispatch(groups,1,1);
     D3D12_RESOURCE_BARRIER after[]={Transition(w.args,u,ind),Transition(w.indices,u,ia)};
     Barriers(self,2,after);
     D3D12_INDEX_BUFFER_VIEW view={w.indices->GetGPUVirtualAddress(),groups*384*4,DXGI_FORMAT_R32_UINT};
@@ -71,6 +85,8 @@ static bool PreCorner(List* self,ClState* s,EmuPso* e,UINT groups,bool probe=fal
     D3D12_RESOURCE_BARRIER end[]={Transition(w.args,ind,c),Transition(w.indices,ia,c)};
     Barriers(self,2,end);
 
+    }
+    groups=totalGroups;
     SetPso(self,e->corner);
     if(e->cutoutBatch)LOG_N(16,"Cutout indexed draw shadow=%d groups=%u",int(e->routeClass==4),groups);
     LOG_N(48,"PreCorner executed ms=%s ps=%s groups=%u slots=%u",e->ms.c_str(),e->ps.c_str(),groups,groups*128);return true;
