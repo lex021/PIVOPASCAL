@@ -49,6 +49,7 @@
 
 use std::hash::{Hash, Hasher};
 
+mod guarded;
 mod guarded_facts;
 
 use super::{
@@ -4051,6 +4052,21 @@ impl Module {
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
+    pub(crate) fn safe_early_z(&self)->bool {
+        self.blocks.iter().all(|b| b.body.iter().all(|&id| {
+            match &self.insts[id as usize].op {
+                Op::Call(f,_) => {
+                    let func=&self.funcs[*f as usize];
+                    func.name.starts_with("dx.op.storeOutput.") ||
+                    (!func.name.contains("discard") && !func.name.contains("HelperLane") &&
+                     !matches!(effect(func),Effect::Writes|Effect::Lanes))
+                }
+                Op::Store(..)|Op::AtomicRmw(..)|Op::CmpXchg(..)=>false,
+                _=>true,
+            }
+        }))
+    }
+
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
         let reached = self.reached();
@@ -9658,5 +9674,185 @@ mod tests {
             "true arm must compute r1 + 1, got {:?}",
             m.insts[tid as usize].op
         );
+    }
+}
+
+// Compute root-constant analysis adapted from Whiskey 0.1.1 (GPL-3.0).
+impl Module {
+    fn is_user_data_handle(&self, handle: V) -> bool {
+        let bound = match self.call_args(handle, "dx.op.annotateHandle") {
+            Some(&[_, bound, _]) => bound,
+            _ => handle,
+        };
+        let Some(&[_, V::Const(bind), index, _]) = self.call_args(bound, "dx.op.createHandleFromBinding") else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return false;
+        };
+        let field = |i: usize| fields.get(i).and_then(|&c| self.int_k(V::Const(c))).map(|(_, k)| k);
+        fields.len() == 4
+            && field(0) == Some(0)
+            && field(1) == Some(0)
+            && field(2) == Some(u64::from(crate::emit::shader::USER_DATA_SPACE))
+            && field(3) == Some(2)
+            && self.int_k(index).map(|(_, k)| k) == Some(0)
+    }
+
+    fn user_dword_of(&self, v: V) -> Option<u32> {
+        let &Op::Extract(read, lane) = self.op_of(v)? else {
+            return None;
+        };
+        if lane > 3 {
+            return None;
+        }
+        let &[_, handle, row] = self.call_args(read, "dx.op.cbufferLoadLegacy.i32")? else {
+            return None;
+        };
+        if !self.is_user_data_handle(handle) {
+            return None;
+        }
+        let plain = |row: V| match self.int_k(row) {
+            Some((32, k)) if k < 1 << 20 => Some(k as u32),
+            _ => None,
+        };
+        Some(plain(row)? * 4 + lane)
+    }
+
+    pub(crate) fn assume_user_dwords(&mut self, assumed: &[(u32, u32)]) -> u32 {
+        if assumed.is_empty() {
+            return 0;
+        }
+        let mut found: Vec<(u32, u32)> = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Some(index) = self.user_dword_of(V::Inst(i))
+                    && let Some(&(_, value)) = assumed.iter().find(|a| a.0 == index)
+                {
+                    found.push((i, value));
+                }
+            }
+        }
+        if found.is_empty() {
+            return 0;
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        for &(i, value) in &found {
+            repl[i as usize] = Some(self.i32(value));
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+        }
+        self.rewrite_values(&repl);
+        found.len() as u32
+    }
+
+    fn flag_of(&self, v: V, depth: u32) -> Option<u32> {
+        if let Some(index) = self.user_dword_of(v) {
+            return Some(index);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let is_k = |v: V| self.int_k(v).is_some();
+        match self.op_of(v)? {
+            &Op::Cmp(_, a, b) | &Op::Bin(_, a, b) => match (is_k(a), is_k(b)) {
+                (false, true) => self.flag_of(a, depth - 1),
+                (true, false) => self.flag_of(b, depth - 1),
+                _ => None,
+            },
+            &Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt, a) => self.flag_of(a, depth - 1),
+            &Op::Select(c, t, f) if is_k(t) && is_k(f) => self.flag_of(c, depth - 1),
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if !matches!(name, "dx.op.tertiary.i32" | "dx.op.binary.i32" | "dx.op.unaryBits.i32") {
+                    return None;
+                }
+                // One operand that is no constant: the dword's.
+                let mut varying = args.iter().skip(1).filter(|&&a| !is_k(a));
+                let one = *varying.next()?;
+                varying.next().is_none().then(|| self.flag_of(one, depth - 1))?
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn flag_gates(&self) -> Vec<crate::emit::FlagGate> {
+        if self.blocks.len() < 2 {
+            return Vec::new();
+        }
+        let tree = self.dominator_tree();
+        // Instructions of each block and the blocks it dominates.
+        let mut under: Vec<u32> = self.blocks.iter().map(|b| (b.phis.len() + b.body.len()) as u32).collect();
+        for &b in tree.order.iter().rev() {
+            let d = tree.idom[b];
+            if b != 0 && d != usize::MAX && d != b {
+                under[d] += under[b];
+            }
+        }
+        let mut gates: Vec<crate::emit::FlagGate> = Vec::new();
+        // The blocks counted so far, by gate and side (a block inside two
+        // guarded regions of one dword is counted once).
+        let mut counted: Vec<[Vec<usize>; 2]> = Vec::new();
+        for &b in &tree.order {
+            let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            let Some(index) = self.flag_of(c, 8) else {
+                continue;
+            };
+            let at = match gates.iter().position(|g| g.index == index) {
+                Some(at) => at,
+                None => {
+                    gates.push(crate::emit::FlagGate { index, branches: 0, guarded: [0; 2] });
+                    counted.push([Vec::new(), Vec::new()]);
+                    gates.len() - 1
+                }
+            };
+            gates[at].branches += 1;
+            if t == f {
+                continue;
+            }
+            for (side, first) in [t, f].into_iter().enumerate() {
+                let alone = tree.idom[first] == b && tree.preds[first].iter().all(|&q| q == b);
+                let inside = counted[at][side].iter().any(|&r| dominates(&tree.idom, r, first));
+                if alone && !inside {
+                    gates[at].guarded[side] += under[first];
+                    counted[at][side].push(first);
+                }
+            }
+        }
+        gates.sort_by_key(|g| (std::cmp::Reverse(g.guarded[0] + g.guarded[1]), g.index));
+        gates
+    }
+
+    fn call_args(&self, v: V, name: &str) -> Option<&[V]> {
+        let V::Inst(i) = v else { return None };
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        (self.funcs[*f as usize].name == name).then_some(&args[..])
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts[i as usize].op)
+    }
+
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        // Everything that read a replaced value reads its replacement
+        // (joins read values from blocks walked after them).
+        for blk in &mut self.blocks {
+            blk.phis.retain(|&p| repl[p as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
+            }
+        }
     }
 }

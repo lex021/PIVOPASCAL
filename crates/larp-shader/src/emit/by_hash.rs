@@ -1457,17 +1457,7 @@ mod tiled_shadow_tests {
     use super::{Rule, rule_for_host, stripped_gone_of};
 
     /// Keep the stripped forms' marks even for programs that try lane pairs first.
-    const SHADOWS: [u64; 9] = [
-        0xd7db57731ada919b,
-        0xb4b0427232707598,
-        0xabd7a22106898c66,
-        0xf133e35efed2a48a,
-        0x20b78ee12ecdb57d,
-        0xce79e9eba7ae0348,
-        0xfa0bd10a35bfef3c,
-        0x922e1d0ee1e19a85,
-        0xbe6ce5d849d51127,
-    ];
+    use super::SHADOWS;
 
     #[test]
     fn cascades_alpha_pairs_on_nvidia_only() {
@@ -1486,3 +1476,15 @@ mod tiled_shadow_tests {
         }
     }
 }
+
+pub(super) const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];

@@ -870,12 +870,32 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = (super::shader_opt() | super::by_hash::corner_passes(super::by_hash::current_hash()))
+        let shadow = if self.threads.is_some() && self.mesh.is_none()
+            && super::shader_opt() & super::bitcode::opt::FOLD != 0
+            && super::by_hash::SHADOWS.contains(&super::by_hash::current_hash()) {
+            super::bitcode::opt::HOIST | super::bitcode::opt::GUARDED
+        } else { 0 };
+        let passes = (shadow | super::shader_opt() | super::by_hash::corner_passes(super::by_hash::current_hash()))
             & super::bitcode::opt::MODULE
             & !super::by_hash::disabled_shader_opt(super::by_hash::current_hash());
         if passes != 0 {
+            if super::lower::watching() {
+                let values=super::lower::user_data_assumed();
+                super::lower::note_assumed_reads(self.m.assume_user_dwords(&values));
+            }
             self.m.optimise(passes);
+            if super::lower::watching() {
+                super::lower::note_flag_gates(self.m.flag_gates());
+            }
+            if self.threads.is_some() && self.mesh.is_none() && passes & super::bitcode::opt::FOLD != 0 {
+                self.m.guard_material_work_with(true, true, true);
+            }
             let used = self.m.usage();
+            if used.wave_ops { self.flags |= flags::WAVE_OPS; }
+            if self.pixel && !self.ordered_views && !self.outputs.is_empty()
+                && self.outputs.iter().all(|o| o.kind == 16) && self.m.safe_early_z() {
+                self.flags |= flags::EARLY_DEPTH;
+            }
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),

@@ -989,7 +989,7 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
+    let want = dynamic_detail::world(LOD_WANT.load(Ordering::Relaxed));
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
@@ -1330,6 +1330,7 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     // SAFETY: the caller's.
+    dynamic_detail::tick();
     unsafe { hand_over(manager) };
     lod_scale_once();
 }
@@ -1341,7 +1342,10 @@ pub unsafe fn asking(manager: usize) {
 unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    static APPLIED_GRASS:AtomicU32=AtomicU32::new(0);
+    let grass=dynamic_detail::grass();
+    let update_grass=grass!=0 && APPLIED_GRASS.load(Ordering::Relaxed)!=grass;
+    if !update_grass && !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1387,6 +1391,15 @@ unsafe fn hand_over(manager: usize) {
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
+    }
+    if grass!=0 && (update_grass || !given.is_empty())
+        && let Some(o)=s.opts.iter().find(|o|o.def.key=="grass_lod" && o.def.target.in_block()) {
+        let v=f64::from(f32::from_bits(grass)).min(o.written().or(o.title).unwrap_or(1.));
+        if unsafe{get(block,o.def.target)}!=Some(v){
+            unsafe{put(block,o.def.target,v)};
+            given.push(format!("dynamic grass_lod={v}"));
+        }
+        APPLIED_GRASS.store(grass,Ordering::Relaxed);
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -2100,5 +2113,81 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+}
+// Two independent limits, sharing a median frame-time sample. Inspired by Aura.
+// The governor never persists transient quality changes into the user's INI.
+mod dynamic_detail {
+    use std::{sync::{Mutex,OnceLock}, time::Instant};
+    use super::{AtomicU32,Ordering::Relaxed};
+    static WORLD:AtomicU32=AtomicU32::new(0);
+    static GRASS:AtomicU32=AtomicU32::new(0);
+    #[derive(Copy,Clone)]
+    struct Policy {low:f32, high:f32, min:f32, max:f32}
+    impl Policy {
+        fn parse(text:&str,floor:f32)->Option<Self>{
+            let v:Vec<f32>=text.split(',').map(|x|x.trim().parse::<f32>()).collect::<Result<_,_>>().ok()?;
+            let [low,high,min,max]=*v.as_slice() else{return None};
+            (v.iter().all(|n|n.is_finite()) && low>1. && high>low && min>=floor && max>=min && max<=4.).then_some(Self{low,high,min,max})
+        }
+        fn step(self,prev:f32,cap:f32,fps:f32)->f32{
+            let top=self.max.min(cap);
+            let scale=if prev>0. { prev } else { top };
+            let delta=if fps<self.low {-0.125} else if fps>self.high {0.0625} else {0.};
+            (scale+delta).clamp(self.min.min(top),top)
+        }
+    }
+    #[derive(Default)]
+    struct Window{last:Option<Instant>,elapsed:f32,samples:Vec<f32>}
+    pub(super) fn world(want:u32)->u32{
+        let live=WORLD.load(Relaxed);
+        if live==0 {want} else if want==0 {live} else {live.min(want)}
+    }
+    pub(super) fn grass()->u32{GRASS.load(Relaxed)}
+    pub(super) fn tick(){
+        static CONFIG:OnceLock<[Option<Policy>;2]>=OnceLock::new();
+        static TIMES:Mutex<Option<Window>>=Mutex::new(None);
+        let [world,grass]=*CONFIG.get_or_init(||{
+            let read=|key:&str,floor| {
+                let text=std::env::var(key).ok()?;
+                let policy=Policy::parse(&text,floor)?;
+                tracing::info!(key,%text,"dynamic detail enabled");
+                Some(policy)
+            };
+            [read("LARP_DYN_LOD",0.5),read("LARP_DYN_GRASS",0.25)]
+        });
+        if (world.is_none() && grass.is_none()) || !super::live(){return}
+        let mut guard=TIMES.lock().unwrap_or_else(|e|e.into_inner());
+        let w=guard.get_or_insert_with(Window::default);
+        let now=Instant::now();
+        let Some(last)=w.last.replace(now) else{return};
+        let dt=now.duration_since(last).as_secs_f32();
+        if dt>0.4 {w.elapsed=0.; w.samples.clear();return}
+        if dt<0.001{return}
+        w.samples.push(dt);
+        w.elapsed+=dt;
+        if w.elapsed<2. || w.samples.len()<8{return}
+        let mid=w.samples.len()/2;
+        let fps=1. / *w.samples.select_nth_unstable_by(mid,f32::total_cmp).1;
+        w.samples.clear(); w.elapsed=0.;
+        drop(guard);
+        if let Some(policy)=world {
+            let cap=f32::from_bits(super::LOD_WANT.load(Relaxed));
+            let next=policy.step(f32::from_bits(WORLD.load(Relaxed)),if cap>0.{cap}else{policy.max},fps);
+            if WORLD.swap(next.to_bits(),Relaxed)!=next.to_bits(){tracing::info!(fps,next,"dynamic world detail");}
+        }
+        if let Some(policy)=grass {
+            let next=policy.step(f32::from_bits(GRASS.load(Relaxed)),policy.max,fps);
+            if GRASS.swap(next.to_bits(),Relaxed)!=next.to_bits(){tracing::info!(fps,next,"dynamic grass detail");}
+        }
+    }
+    #[test]
+    fn thresholds_and_limits(){
+        let p=Policy::parse("15,19,0.5,1",0.5).unwrap();
+        assert_eq!(p.step(0.5,1.,9.),0.5);
+        assert_eq!(p.step(0.75,1.,16.),0.75);
+        assert_eq!(p.step(0.75,1.,24.),0.8125);
+        assert_eq!(p.step(1.,0.25,24.),0.25);
+        assert!(Policy::parse("12,11,0.25,1",0.25).is_none());
     }
 }

@@ -1186,6 +1186,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
 pub(crate) mod host;
+pub(crate) mod spec;
 mod known;
 mod make;
 mod manifest;

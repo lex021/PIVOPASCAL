@@ -553,6 +553,7 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
+    pub(crate) spec: Arc<super::spec::Spec>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1004,6 +1005,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+            spec: Arc::default(),
                 compute: true,
                 mesh: false,
                 visibility: None,
@@ -1074,6 +1076,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+            spec: Arc::default(),
                 compute: false,
                 mesh: true,
                 visibility,
@@ -1257,6 +1260,7 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         Some(HostPipeline {
+            spec: Arc::default(),
             compute: false,
             mesh: false,
             visibility: None,

@@ -21509,3 +21509,33 @@ mod scalar_scc_tests {
         }
     }
 }
+
+thread_local! {
+    static WATCH: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static ASSUMED: std::cell::RefCell<(Vec<(u32, u32)>, u32)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    static FLAG_GATES: std::cell::RefCell<Vec<super::FlagGate>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+pub(super) fn with_user_data_assumed<R, E>(assumed: &[(u32, u32)], f: impl FnOnce() -> Result<R, E>) -> Result<(R, u32), E> {
+    let was = ASSUMED.replace((assumed.to_vec(), 0));
+    let old = WATCH.replace(true); let r = f(); WATCH.set(old);
+    let (_, replaced) = ASSUMED.replace(was);
+    r.map(|r| (r, replaced))
+}
+
+pub(super) fn user_data_assumed() -> Vec<(u32, u32)> {
+    ASSUMED.with_borrow(|a| a.0.clone())
+}
+
+pub(super) fn note_assumed_reads(reads: u32) {
+    ASSUMED.with_borrow_mut(|a| a.1 = reads);
+}
+
+pub(super) fn note_flag_gates(gates: Vec<super::FlagGate>) {
+    FLAG_GATES.set(gates);
+}
+
+pub fn flag_gates_lowered() -> Vec<super::FlagGate> {
+    FLAG_GATES.take()
+}
+
+pub(super) fn watching()->bool { WATCH.get() }

@@ -2137,3 +2137,41 @@ mod widen_tests {
         );
     }
 }
+
+pub use lower::flag_gates_lowered;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlagGate {
+    /// The dword's place in the user data.
+    pub index: u32,
+    /// The branches it decides.
+    pub branches: u32,
+    /// The instructions that run only where such a branch goes its first
+    /// way, and only where it goes its second (the blocks the branch alone
+    /// leads to, counted once each).
+    pub guarded: [u32; 2],
+}
+
+/// Most user-data dwords one translation takes as known
+/// ([`translate_assuming`]).
+pub const MOST_ASSUMED: usize = 4;
+
+/// [`translate`] of `container` for the draws and dispatches whose user
+/// data hold `value` at `index`, for each `(index, value)` of `assumed`
+/// (at most [`MOST_ASSUMED`]; a place the program does not read assumes
+/// nothing): every read of such a dword is the value, and what the value
+/// decides is folded and left out. With it, how many reads were replaced
+/// (0: the shader is the plain translation's).
+///
+/// The shader is for those draws only: whoever binds it compares the user
+/// data it binds with `assumed` first. Its interface is the plain
+/// translation's (the reads are replaced in the finished module, after
+/// everything the host binds by was decided), so the two share a root
+/// signature and a binding plan and differ in code alone; a caller can
+/// check it by comparing every field but `dxil` with the plain
+/// translation's. It is made in memory and is no part of the shader cache.
+pub fn translate_assuming(container: &[u8], assumed: &[(u32, u32)], ray_queries: bool) -> Result<(HostShader, u32), ShaderError> {
+    if assumed.len() > MOST_ASSUMED {
+        return Err(ShaderError::Malformed("more assumed user-data dwords than a translation takes"));
+    }
+    lower::with_user_data_assumed(assumed, || translate_with_ray_queries(container,ray_queries))
+}

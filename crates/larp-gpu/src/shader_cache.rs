@@ -559,3 +559,10 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }
+
+pub(crate) fn host_shader_assuming(container: &[u8], assumed: &[(u32,u32)]) -> Result<(HostShader,u32,Vec<larp_shader::emit::FlagGate>),String> {
+    use larp_shader::emit;
+    let _=emit::flag_gates_lowered();
+    let (host,n)=emit::translate_assuming(container,assumed,crate::rt::supports_ray_queries()).map_err(|e|e.to_string())?;
+    Ok((host,n,emit::flag_gates_lowered()))
+}
