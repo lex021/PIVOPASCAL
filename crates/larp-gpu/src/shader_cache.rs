@@ -98,6 +98,7 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        hash.update(&[u8::from(larp_shader::emit::wave_uniform_opt()),u8::from(larp_shader::emit::pixel_wave_skip())]);
         *hash.finalize().as_bytes()
     })
 }

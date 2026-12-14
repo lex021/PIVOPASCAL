@@ -1,4 +1,4 @@
-//! Adapted from Whiskey 0.1.1 (GPL-3.0). Direct compute dispatches only.
+//! Adapted from Whiskey 0.1.1 (GPL-3.0). Direct and indirect compute dispatches with host-bound root constants.
 //! `LARP_SHADER_SPECIALIZE` (off unless set): a compute program whose
 //! branches are decided by root constants of the title's that hold one
 //! value for the whole run of a pipeline (a mode or a feature flag of a
@@ -143,9 +143,11 @@ pub(crate) fn places_of(gates: &[FlagGate], user: &[UserData]) -> Vec<Place> {
         .iter()
         .filter(|g| g.guarded[0].max(g.guarded[1]) >= MIN_GUARDED)
         .filter_map(|g| {
-            let u = user
-                .iter()
-                .find(|u| u.index == g.index && u.root == RootType::Constants)?;
+            let u = user.iter().find(|u| {
+                u.index == g.index
+                    && u.root == RootType::Constants
+                    && user.iter().filter(|v| v.index == g.index).count() == 1
+            })?;
             Some(Place {
                 index: u.index,
                 slot: u.slot,
@@ -700,6 +702,23 @@ mod tests {
 
     /// Only the title's root constants that guard enough are assumed, the
     /// heaviest first and no more than a translation takes.
+    #[test]
+    fn split_indirect_preserves_gpu_group_base_and_ambiguous_words() {
+        let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+        let users = [
+            user(0, 0, base, 0),
+            user(1, 2, RootType::Constants, 3),
+            user(2, 2, RootType::Constants, 4),
+            user(2, 0, base, 0),
+        ];
+        let candidates = places_of(
+            &[gate(0, [999, 0]), gate(1, [999, 0]), gate(2, [999, 0])],
+            &users,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].index, 1);
+    }
+
     #[test]
     fn only_heavy_root_constants_are_assumed() {
         let users = [

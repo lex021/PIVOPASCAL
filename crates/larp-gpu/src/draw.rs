@@ -3972,13 +3972,12 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_from(list, false, p, compute, compute, None)
+        self.bind_from(list, p, compute, compute, None)
     }
 
     fn bind_from(
         &mut self,
         list: &HostList,
-        direct: bool,
         p: &HostPipeline,
         compute: bool,
         title_compute: bool,
@@ -4047,11 +4046,17 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        let mut chosen=&p.pso;
-        if direct && compute && title_compute && crate::pipeline::spec::mode()==crate::pipeline::spec::Mode::On {
-            if let Some(v)=crate::pipeline::spec::Spec::choose(p,|slot,dword|self.user_value(true,slot,RootType::Constants,dword)) {
-                chosen=&v.pso;
-            }
+        let mut chosen = &p.pso;
+        // Direct dispatch and ExecuteIndirect share host constants. The latter
+        // takes only XYZ from the argument buffer. Split dispatch additionally
+        // writes USER_GROUP_BASE, which places_of excludes by root type.
+        if compute && title_compute && mesh_output.is_none()
+            && crate::pipeline::spec::mode() == crate::pipeline::spec::Mode::On
+            && let Some(v) = crate::pipeline::spec::Spec::choose(p, |slot, dword| {
+                self.user_value(true, slot, RootType::Constants, dword)
+            })
+        {
+            chosen = &v.pso;
         }
         if self.host_pipeline != chosen.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
@@ -5090,7 +5095,7 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
-        if !self.bind_from(list, true, p, true, true, None) {
+        if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -6776,7 +6781,7 @@ impl State {
         let Some(indices) = list.mesh_indices(u64::from(bytes)) else { return false };
         // SAFETY: the list owns the scratch allocation through execution.
         let address = unsafe { indices.GetGPUVirtualAddress() };
-        if !self.bind_from(list, false, &split.indices, true, false, Some((0, Some(address)))) {
+        if !self.bind_from(list, &split.indices, true, false, Some((0, Some(address)))) {
             return false;
         }
         let l = &list.list;
@@ -6796,7 +6801,7 @@ impl State {
             }
             l.ResourceBarrier(&[transition(uav, index)]);
         }
-        let drawn = self.bind_from(list, false, &split.graphics, false, false, None);
+        let drawn = self.bind_from(list, &split.graphics, false, false, None);
         if drawn {
             self.targets_used(list);
             // SAFETY: the pipeline and index buffer are live. The compute
@@ -7038,7 +7043,7 @@ impl State {
         let compute = inline.as_ref().map_or(mesh.compute.as_ref(), |(compute, ..)| *compute);
         // SAFETY: the command list holds the indexed scratch through completion.
         let index_address = inline.as_ref().map(|(_, buffer, ..)| unsafe { buffer.GetGPUVirtualAddress() });
-        if !self.bind_from(list, false, compute, true, false, Some((address, index_address))) {
+        if !self.bind_from(list, compute, true, false, Some((address, index_address))) {
             if reuse_previous {
                 // SAFETY: the previous record left geometry in shader-read state.
                 unsafe {
@@ -7092,7 +7097,7 @@ impl State {
             // and argument regions before either is fetched for graphics.
             unsafe { l.ResourceBarrier(&[crate::host::transition(&indices.buffer, uav, index_read)]) };
         }
-        let drawn = self.bind_from(list, false, p, false, false, Some((address, None)));
+        let drawn = self.bind_from(list, p, false, false, Some((address, None)));
         if drawn {
             crate::cardzones::export::command(list, "fallback-draw", match &record { MeshRecord::Groups(_) => None, MeshRecord::Indirect(..) => Some(1), MeshRecord::Batched { records, .. } => Some(*records) });
             self.targets_used(list);
@@ -9521,6 +9526,14 @@ impl State {
             MESH => self.prepare_for(list, false, true),
             DISPATCH => {
                 if self.bind(list, p, true) {
+                    if self.host_pipeline != p.pso.as_raw() as usize {
+                        static FIRST: std::sync::Once = std::sync::Once::new();
+                        FIRST.call_once(|| tracing::info!(
+                            target: "larp_gpu::pipeline::spec",
+                            hash = %p.stages[0].shader.hash, max, counted = count.is_some(),
+                            split = parts.is_some(), "shader variants: bound indirect compute"
+                        ));
+                    }
                     Prepare::Ready
                 } else {
                     Prepare::Dropped

@@ -51,82 +51,69 @@ struct ConeStats {
     insts: usize,
 }
 
-fn uniform(v: V, uni: &[bool]) -> bool {
-    match v {
-        V::Inst(i) => uni[i as usize],
-        V::Const(_) => true,
-        _ => false,
-    }
-}
 impl Module {
-    // Only immutable expressions. Never propagate a wave fact through loop phis.
-    fn uniform_lighting(&mut self) -> Vec<bool> {
-        let mut uni = vec![false; self.insts.len()];
-        let mut repl = vec![None; self.insts.len()];
-        let mut folded = false;
-        for block in &self.blocks {
-            for &id in &block.body {
-                let op = &self.insts[id as usize].op;
-                let mut same = true;
-                for_each_operand(op, |v| same &= uniform(v, &uni));
-                uni[id as usize] = same
-                    && match op {
-                        Op::Bin(..)
-                        | Op::Cast(..)
-                        | Op::Cmp(..)
-                        | Op::Select(..)
-                        | Op::Extract(..) => true,
-                        Op::Call(f, args) => {
-                            let name = self.funcs[*f as usize].name.as_str();
-                            if name.starts_with("dx.op.waveReadLaneFirst.") && args.len() == 2 {
-                                repl[id as usize] = Some(args[1]);
-                                folded = true;
-                                true
-                            } else {
-                                [
-                                    "dx.op.groupId.",
-                                    "dx.op.cbufferLoadLegacy.",
-                                    "dx.op.createHandleFromBinding",
-                                    "dx.op.annotateHandle",
-                                    "dx.op.createHandleFromHeap",
-                                    "dx.op.binary.",
-                                    "dx.op.unary.",
-                                    "dx.op.tertiary.",
-                                ]
-                                .iter()
-                                .any(|prefix| name.starts_with(prefix))
-                            }
-                        }
-                        _ => false,
-                    };
+    // Helper lanes do not vote. A bypass is legal only where no reachable
+    // implicit sample, quad exchange or derivative can need their values.
+    // Propagate backwards over the original CFG, including loop backedges.
+    fn pixel_skip_limits(&self) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut pred = vec![Vec::new(); n];
+        let mut limits = vec![0; n];
+        let mut work = Vec::new();
+        let needs_quad: Vec<_> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                name.starts_with("deriv")
+                    || name.starts_with("quad")
+                    || name.starts_with("calculateLOD")
+                    || name.starts_with("textureGather")
+                    || (name.starts_with("sample")
+                        && !name.starts_with("sampleLevel.")
+                        && !name.starts_with("sampleCmpLevelZero."))
+            })
+            .collect();
+        for (i, b) in self.blocks.iter().enumerate() {
+            for &next in successors(b.term).iter() {
+                pred[next].push(i);
+            }
+            if let Some(last) = b.body.iter().rposition(
+                |&id| matches!(self.insts[id as usize].op,Op::Call(f,_) if needs_quad[f as usize]),
+            ) {
+                limits[i] = last + 1;
+                work.push(i);
             }
         }
-        if folded {
-            for block in &mut self.blocks {
-                block.body.retain(|&id| repl[id as usize].is_none());
-                for &id in block.phis.iter().chain(&block.body) {
-                    super::map_operands(&mut self.insts[id as usize].op, |v| {
-                        super::resolve(&repl, v)
-                    });
-                }
-                if let Some(Term::CondBr(v, t, f)) = block.term {
-                    block.term = Some(Term::CondBr(super::resolve(&repl, v), t, f));
+        while let Some(i) = work.pop() {
+            for &prev in &pred[i] {
+                if limits[prev] != usize::MAX {
+                    limits[prev] = usize::MAX;
+                    work.push(prev);
                 }
             }
         }
-        uni
+        limits
     }
-
     pub(crate) fn guard_material_work_with(
         &mut self,
         allow_uniform: bool,
         allow_wave_skip: bool,
         allow_loops: bool,
+        pixel: bool,
     ) {
         if self.blocks.is_empty() || self.blocks.len() > MAX_BLOCKS_FOR_GATING {
             return;
         }
-        let facts = self.uniform_lighting();
+        if !self.blocks.iter().any(|b| {
+            b.body
+                .iter()
+                .any(|&i| matches!(self.insts[i as usize].op, Op::Select(..)))
+        }) {
+            return;
+        }
+        let limits = pixel.then(|| self.pixel_skip_limits());
+        let facts = self.wave_uniformity();
         let effects = self.effects();
         let mut uses = vec![0usize; self.insts.len()];
         for block in &self.blocks {
@@ -148,14 +135,12 @@ impl Module {
             if remaining == 0 {
                 break;
             }
-            if (!allow_loops && self.blocks.iter().any(|block| !block.phis.is_empty()))
-                || self.blocks[b].term.is_none()
-            {
+            if (!allow_loops && !facts.loops_of[b].is_empty()) || self.blocks[b].term.is_none() {
                 continue;
             }
             let body = &self.blocks[b].body;
             let mut best: Option<(u32, Gate)> = None;
-            let mut start = 0;
+            let mut start = limits.as_ref().map_or(0, |v| v[b]);
             while start < body.len() {
                 let Op::Select(cond @ V::Inst(_), _, _) = self.insts[body[start] as usize].op
                 else {
@@ -176,7 +161,7 @@ impl Module {
                     )
                 });
                 if types_ok {
-                    let is_uniform = allow_uniform && uniform(cond, &facts);
+                    let is_uniform = allow_uniform && facts.at(cond, b);
                     if is_uniform || allow_wave_skip {
                         let dynamic_uniform = !is_uniform;
                         for take_true in [true, false] {
@@ -492,9 +477,108 @@ mod tests {
             118,
             &[lane],
         );
-        s.m.uniform_lighting();
+        assert!(s.m.fold_uniform_wave_reads(false));
         assert!(!s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == same));
         assert!(s.m.blocks[b].body.iter().any(|&i| V::Inst(i) == varying));
+    }
+
+    #[test]
+    fn fast_skip_pixel_dxil_with_varying_position() {
+        use crate::emit::container::SigElement;
+        let mut s = crate::emit::shader::Shader::new(true);
+        s.inputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 1,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let xcol = s.m.i8(0);
+        let undef = s.m.undef(s.t.i32);
+        let x = s.op(
+            b,
+            "loadInput.f32",
+            Attr::ReadNone,
+            s.t.f32,
+            4,
+            &[zero, zero, xcol, undef],
+        );
+        let i = s.m.cast(b, super::super::Cast::FpToUi, x, s.t.i32);
+        let cond = s.m.cmp(b, pred::NE, i, zero);
+        let mut acc = x;
+        for _ in 0..20 {
+            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, x]);
+        }
+        let sel = s.m.select(b, cond, acc, x);
+        s.op(
+            b,
+            "storeOutput.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            5,
+            &[zero, zero, xcol, sel],
+        );
+        s.m.terminate(b, Term::Ret);
+        let before = s.m.blocks.len();
+        s.m.guard_material_work_with(true, true, true, true);
+        assert_eq!(s.m.blocks.len(), before + 2);
+        let mut dxil = s.finish();
+        assert!(!dxil.is_empty());
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path() {
+            let mut validator = crate::emit::validator::Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut dxil).unwrap();
+        }
+    }
+
+    #[test]
+    fn pixel_fast_skip_preserves_helper_inputs_across_blocks() {
+        for derivative in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(true);
+            let b = s.entry;
+            let end = s.m.new_block();
+            let ptr = s.m.global("color", s.t.f32, 3);
+            let x = s.m.load(b, ptr);
+            let flag = s.m.global("flag", s.t.i32, 3);
+            let value = s.m.load(b, flag);
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(b, pred::NE, value, zero);
+            let mut acc = x;
+            for _ in 0..20 {
+                acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, x]);
+            }
+            let sel = s.m.select(b, cond, acc, x);
+            s.m.terminate(b, Term::Br(end));
+            let out = if derivative {
+                s.op(end, "derivCoarseX.f32", Attr::ReadNone, s.t.f32, 83, &[sel])
+            } else {
+                sel
+            };
+            s.m.store(end, ptr, out);
+            s.m.terminate(end, Term::Ret);
+            let before = s.m.blocks.len();
+            s.m.guard_material_work_with(true, true, true, true);
+            assert_eq!(s.m.blocks.len(), before + if derivative { 0 } else { 2 });
+        }
     }
 
     #[test]
@@ -534,7 +618,7 @@ mod tests {
         s.m.terminate(b, Term::Ret);
 
         let before_blocks = s.m.blocks.len();
-        s.m.guard_material_work_with(false, true, true);
+        s.m.guard_material_work_with(false, true, true, false);
         assert_eq!(
             s.m.blocks.len(),
             before_blocks + 2,
@@ -591,7 +675,7 @@ mod tests {
         s.m.terminate(b, Term::Ret);
 
         let before = s.m.blocks.len();
-        s.m.guard_material_work_with(false, true, true);
+        s.m.guard_material_work_with(false, true, true, false);
         assert_eq!(s.m.blocks.len(), before + 2);
         let has_not = s.m.blocks[b]
             .body
@@ -657,7 +741,7 @@ mod tests {
         s.m.terminate(exit_b, Term::Ret);
 
         let before = s.m.blocks.len();
-        s.m.guard_material_work_with(false, true, true);
+        s.m.guard_material_work_with(false, true, true, false);
         assert_eq!(
             s.m.blocks.len(),
             before + 2,
@@ -704,7 +788,7 @@ mod tests {
         s.m.terminate(b, Term::Ret);
 
         let before = s.m.blocks.len();
-        s.m.guard_material_work_with(false, true, true);
+        s.m.guard_material_work_with(false, true, true, false);
         assert_eq!(
             s.m.blocks.len(),
             before,

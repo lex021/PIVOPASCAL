@@ -884,11 +884,17 @@ impl Shader {
                 super::lower::note_assumed_reads(self.m.assume_user_dwords(&values));
             }
             self.m.optimise(passes);
+            let compute = self.threads.is_some() && self.mesh.is_none();
+            let waves = (compute || self.pixel) && self.geometry.is_none()
+                && passes & super::bitcode::opt::FOLD != 0;
+            if waves && super::wave_uniform_opt() {
+                self.m.optimise_waves(self.pixel, passes);
+            }
             if super::lower::watching() {
                 super::lower::note_flag_gates(self.m.flag_gates());
             }
-            if self.threads.is_some() && self.mesh.is_none() && passes & super::bitcode::opt::FOLD != 0 {
-                self.m.guard_material_work_with(true, true, true);
+            if waves && (compute || super::pixel_wave_skip()) {
+                self.m.guard_material_work_with(true, true, true, self.pixel);
             }
             let used = self.m.usage();
             if used.wave_ops { self.flags |= flags::WAVE_OPS; }

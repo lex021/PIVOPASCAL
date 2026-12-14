@@ -2175,3 +2175,14 @@ pub fn translate_assuming(container: &[u8], assumed: &[(u32, u32)], ray_queries:
     }
     lower::with_user_data_assumed(assumed, || translate_with_ray_queries(container,ray_queries))
 }
+
+/// Compute and pixel wave provenance, including divergent loop exits.
+pub fn wave_uniform_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WAVE_UNIFORM").as_deref()!=Ok("0"))
+}
+/// Pixel fast skip is enabled on NVIDIA by default.
+pub fn pixel_wave_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIXEL_WAVE_SKIP").map_or_else(|_|host_nvidia(),|s|s=="1"))
+}
