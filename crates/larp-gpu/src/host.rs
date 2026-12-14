@@ -11138,6 +11138,8 @@ impl Host {
     /// each on its old texture until the new one's copies run before every
     /// list that can read it). Whether there was anything to send.
     fn mips_send(&self, number: u64) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
