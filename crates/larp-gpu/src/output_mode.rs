@@ -104,3 +104,7 @@ pub(crate) fn requested_display() -> Option<Size> {
         tracing::info!(?size,"Pascal display size");Some(size)
     })
 }
+
+pub(crate) fn fits(width: u32, height: u32) -> bool {
+    SELECTED.get().or(MAX_IMPLICIT.get()).is_some_and(|&(w, h)| w <= width && h <= height)
+}

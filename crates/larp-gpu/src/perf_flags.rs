@@ -32,19 +32,31 @@ pub(crate) fn fast_heap_tables() -> bool {
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool(
+        &ON,
+        "LARP_OPT_COPY_BATCH",
+        "copy-upload batching & coalescing",
+    )
 }
 
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool(
+        &ON,
+        "LARP_OPT_VIEW_MIRROR",
+        "descriptor view mirror fast path",
+    )
 }
 
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool(
+        &ON,
+        "LARP_OPT_LIST_REUSE",
+        "command-list reset/recycle fast path",
+    )
 }
 
 #[inline]
@@ -95,4 +107,23 @@ mod tests {
             );
         }
     }
+}
+
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_ASYNC_RESIDENT",
+        "asynchronous texture residency (EnqueueMakeResident)",
+    )
+}
+
+pub(crate) fn stream_loan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_STREAM_LOAN", "streaming stream_loan")
+}
+
+pub(crate) fn pager_backoff() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PAGER_BACKOFF", "streaming pager_backoff")
 }

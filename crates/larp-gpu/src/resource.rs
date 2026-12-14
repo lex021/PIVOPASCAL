@@ -2403,7 +2403,9 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let mut d = host_desc(desc);
+    let half = title.is_some() && crate::ui_half::wanted_now(d.width,d.height,d.format,d.flags,d.mip_levels,at);
+    if half { (d.width,d.height)=crate::ui_half::HALF; }
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -2475,6 +2477,17 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let half_depth = in_pool.is_none()
+        && crate::ui_half::depth_wanted_now(d.width, d.height, d.format, d.flags, d.mip_levels);
+    let desc1 = if half_depth {
+        D3D12_RESOURCE_DESC1 {
+            Width: crate::ui_half::HALF.0,
+            Height: crate::ui_half::HALF.1,
+            ..desc1
+        }
+    } else {
+        desc1
+    };
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2515,22 +2528,42 @@ fn host_texture(
             }
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
-        // SAFETY: a description of the host's layout, a clear value of the
-        // same (format, then color or depth and stencil), the formats as
-        // many as given; the out pointer is ours.
-        let made = unsafe {
-            device.CreateCommittedResource3(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
-                &mut texture,
-            )
+        // Read-only committed textures (`d.flags == 0`) can be created not
+        // resident and paged in asynchronously via `EnqueueMakeResident`
+        // (`crate::async_residency`, `LARP_ASYNC_RESIDENT`, default on).
+        let try_async = d.flags == 0;
+        let async_flag = if try_async {
+            crate::async_residency::texture_heap_flag(&host.device)
+        } else {
+            D3D12_HEAP_FLAG_NONE
         };
-        made.map(|()| texture)
+        let make_committed = |hflag: D3D12_HEAP_FLAGS| {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: a description of the host's layout, a clear value of the
+            // same (format, then color or depth and stencil), the formats as
+            // many as given; the out pointer is ours.
+            let made = unsafe {
+                device.CreateCommittedResource3(
+                    &heap,
+                    hflag,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut tex,
+                )
+            };
+            made.map(|()| tex)
+        };
+        if async_flag != D3D12_HEAP_FLAG_NONE {
+            if let Ok(Some(t)) = make_committed(async_flag) {
+                if crate::async_residency::enqueue(&host.device, &t) {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        make_committed(D3D12_HEAP_FLAG_NONE)
     };
     let mut made = make(&casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
@@ -2559,6 +2592,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
+            if half || half_depth {crate::ui_half::halved(&t);}
             Some((t, casts.into_boxed_slice()))
         }
         made => {

@@ -573,6 +573,7 @@ impl Locked {
             }
             Pause::Held { ceiling, room } => (ceiling, room),
         };
+        if !crate::perf_flags::stream_loan() { return false; }
         let Some(to) = loan(self.used(), asked, self.budget(), ceiling) else {
             return false;
         };
@@ -969,6 +970,7 @@ thread_local! {
 /// either allocator lock. A release wakes waiters early; otherwise the wait
 /// is capped at one millisecond.
 fn backoff_refused_allocation() {
+    if !crate::perf_flags::pager_backoff() { return; }
     let wait = REFUSAL_STREAK.with(|streak| {
         let next = streak.get().saturating_add(1);
         streak.set(next);

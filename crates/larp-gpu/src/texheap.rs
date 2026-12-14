@@ -40,12 +40,22 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+};
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        flags: u32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -57,7 +67,14 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    #[cfg(test)]
+    fn larp_d3d12ma_test_release(heaps: *mut c_void);
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    #[cfg(test)]
+    fn larp_d3d12ma_info_key_equal(
+        a: *const D3D12_RESOURCE_DESC,
+        b: *const D3D12_RESOURCE_DESC,
+    ) -> i32;
     fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -79,7 +96,11 @@ const SMALL_CARD: u64 = 10 << 30;
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown, the default).
 pub(crate) fn block_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+    if dedicated != 0 && dedicated < SMALL_CARD {
+        SMALL_CARD_BLOCK
+    } else {
+        BLOCK
+    }
 }
 
 /// The heap size chosen at the allocator's making ([`block_for`]).
@@ -113,7 +134,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let block = block_for(dedicated);
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -205,10 +226,15 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 }
 
 pub(crate) fn trim_empty() {
-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return;
+    };
     let bytes = unsafe { larp_d3d12ma_trim_empty(allocator.0) };
     if bytes != 0 {
-        tracing::info!(released_mb = bytes >> 20, "texture allocator: reclaimed empty card-memory blocks");
+        tracing::info!(
+            released_mb = bytes >> 20,
+            "texture allocator: reclaimed empty card-memory blocks"
+        );
     }
 }
 
@@ -228,6 +254,52 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_field_of_a_description_is_in_its_key() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 512,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
+            // SAFETY: two whole descriptions.
+            unsafe { larp_d3d12ma_info_key_equal(a, b) == 1 }
+        };
+        assert!(equal(&base, &base));
+        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
+            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            |d| d.Alignment = 4096,
+            |d| d.Width = 1024,
+            |d| d.Height = 512,
+            |d| d.DepthOrArraySize = 6,
+            |d| d.MipLevels = 9,
+            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            |d| d.SampleDesc.Count = 4,
+            |d| d.SampleDesc.Quality = 1,
+            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut other = base;
+            change(&mut other);
+            assert!(!equal(&base, &other), "field {i}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -237,5 +309,92 @@ mod tests {
         assert_eq!(block_for(12 << 30), BLOCK);
         assert_eq!(block_for(0), BLOCK);
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+}
+
+const INFO_CACHE: u32 = 1;
+const NARROW_SEARCH: u32 = 2;
+fn info_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_TEXTURE_ALLOC_INFO_CACHE",
+        "placed textures' allocation info asked once",
+    )
+}
+
+fn narrow_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_TEXHEAP_FAST_SEARCH",
+        "placed textures' heap search narrowed",
+    )
+}
+
+fn allocator_flags() -> u32 {
+    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+}
+
+#[cfg(test)]
+pub(crate) fn check_placed(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: D3D12_RESOURCE_DESC,
+) {
+    // SAFETY: the isolated hardware test keeps the device alive and owns each COM result once.
+    unsafe {
+        let adapter: IDXGIAdapter =
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .unwrap()
+                .EnumAdapterByLuid(device.GetAdapterLuid())
+                .unwrap();
+        let mut heaps = std::ptr::null_mut();
+        larp_d3d12ma_create(
+            device.as_raw(),
+            adapter.as_raw(),
+            SMALL_CARD_BLOCK,
+            INFO_CACHE | NARROW_SEARCH,
+            &mut heaps,
+        )
+        .ok()
+        .unwrap();
+        let mut live = Vec::new();
+        for n in 0..96 {
+            let side = [32, 64, 128, 256][n % 4];
+            let d = D3D12_RESOURCE_DESC {
+                Width: side,
+                Height: side as u32,
+                ..desc
+            };
+            let mut raw = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0, 0, 0);
+            larp_d3d12ma_texture(
+                heaps,
+                device.as_raw(),
+                &d,
+                0,
+                1,
+                &mut raw,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+            .ok()
+            .unwrap();
+            assert!(!raw.is_null());
+            let texture = ID3D12Resource::from_raw(raw);
+            assert_eq!(texture.GetDesc().Width, side);
+            assert!(bytes >= side * side * 4);
+            live.push(texture);
+            if n % 3 == 2 {
+                live.swap_remove(n / 3);
+            }
+        }
+        drop(live);
+        let (mut total, mut used) = (0, 0);
+        larp_d3d12ma_bytes(heaps, &mut total, &mut used);
+        assert_eq!(used, 0);
+        larp_d3d12ma_trim_empty(heaps);
+        larp_d3d12ma_test_release(heaps);
     }
 }

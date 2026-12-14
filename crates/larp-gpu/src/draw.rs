@@ -419,6 +419,7 @@ pub(crate) struct State {
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
+    half_target: bool,
     hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
@@ -2836,6 +2837,7 @@ impl State {
             depth_view,
             viewports,
             scissors,
+            half_target,
             hud_scissors,
             blend,
             stencil,
@@ -2900,6 +2902,7 @@ impl State {
         *depth_view = None;
         viewports.reuse();
         scissors.reuse();
+        *half_target=false;
         hud_scissors.reuse();
         *blend = None;
         *stencil = None;
@@ -3349,6 +3352,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
+        self.half_target=false;
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
@@ -3368,6 +3372,7 @@ impl State {
                 }
                 continue;
             };
+            if self.targets.is_empty(){ self.half_target=crate::ui_half::is_halved(texture); }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -3377,6 +3382,7 @@ impl State {
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            if self.targets.is_empty(){ self.half_target=crate::ui_half::is_halved(texture); }
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
@@ -8794,11 +8800,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let half = frontend.is_none() && self.half_ui(list);
             unsafe {
                 crate::cardzones::export::command(list, "graphics", None);
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if half { scissors(list,&self.scissors); viewports(list,&self.viewports); }
             if hud.is_some() {
                 scissors(list, &self.scissors);
             }
@@ -8853,6 +8861,24 @@ impl State {
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+    fn half_ui(&mut self, list: &HostList) -> bool {
+        if !self.half_target || !crate::ui_half::exceeds(&self.viewports) {
+            return false;
+        }
+        let mut halved = std::mem::take(&mut self.hud_scissors);
+        halved.clear();
+        halved.extend(self.scissors.iter().map(crate::ui_half::scissor));
+        scissors(list, &halved);
+        self.hud_scissors = halved;
+        let mut vps = [D3D12_VIEWPORT::default(); 16];
+        let n = self.viewports.len().min(16);
+        for (to, v) in vps.iter_mut().zip(&self.viewports) {
+            *to = crate::ui_half::viewport(v);
+        }
+        viewports(list, &vps[..n]);
+        true
+    }
+
     fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
         map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
         scissors(list, &self.hud_scissors);
@@ -9164,11 +9190,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let half = hud.is_none() && self.half_ui(list);
             unsafe {
                 crate::cardzones::export::command(list, "indexed", None);
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if half { scissors(list,&self.scissors); viewports(list,&self.viewports); }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -9590,6 +9618,7 @@ impl State {
                 if parts.is_some() { " in parts" } else { "" }
             )
         });
+        let half = matches!(kind, DRAW | INDEXED) && self.half_ui(list);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -9625,6 +9654,10 @@ impl State {
                 )
             }
         };
+        if half {
+            scissors(list, &self.scissors);
+            viewports(list, &self.viewports);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

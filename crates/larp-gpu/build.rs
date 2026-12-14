@@ -14,6 +14,7 @@ fn main() {
     }
     cc::Build::new()
         .cpp(true)
+        .flag_if_supported("/EHsc")
         .std("c++17")
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
