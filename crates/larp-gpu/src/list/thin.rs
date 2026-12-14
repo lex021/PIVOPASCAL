@@ -967,6 +967,32 @@ plain! {
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n
 }
+const PIX_CALL: u64 = after(22);
+
+fn record_pix(this: This, slot: u64, meta: u32, data: *const std::ffi::c_void, size: u32) {
+    if crate::pix::enabled() {
+        // SAFETY: copy the bounded marker payload during the caller's recording call.
+        let bytes = unsafe { crate::pix::wire_bytes(data, size) };
+        front(this).put_with(PIX_CALL, &[slot, u64::from(meta), bytes.len() as u64], &[bytes]);
+    }
+}
+
+extern "system" fn pix_set(this: This, meta: u32, data: *const std::ffi::c_void, size: u32) {
+    record_pix(this, 56, meta, data, size);
+}
+
+extern "system" fn pix_begin(this: This, meta: u32, data: *const std::ffi::c_void, size: u32) {
+    record_pix(this, 57, meta, data, size);
+}
+
+extern "system" fn pix_end(this: This) {
+    record_pix(this, 58, 0, std::ptr::null(), 0);
+}
+
+extern "system" fn pix_insert(this: This, opcode: u8, data: *const std::ffi::c_void, size: u32) {
+    record_pix(this, 59, opcode.into(), data, size);
+}
+
 const RESET: u64 = after(0);
 const CLOSE: u64 = after(1);
 const UPLOAD: u64 = after(2);
@@ -1347,6 +1373,13 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 super::close(list);
                 closed = true;
             }
+            PIX_CALL => match n {
+                56 => super::set_marker(list, w[1] as u32, at_or(w, 3), w[2] as u32),
+                57 => super::begin_event(list, w[1] as u32, at_or(w, 3), w[2] as u32),
+                58 => super::end_event(list),
+                59 => super::insert_gpu_marker(list, w[1] as u8, at_or(w, 3), w[2] as u32),
+                _ => unreachable!(),
+            },
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
@@ -1446,7 +1479,11 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    f[56] = pix_set as *const ();
+    f[57] = pix_begin as *const ();
+    f[58] = pix_end as *const ();
     if newer {
+        f[59] = pix_insert as *const ();
         f[142] = quad_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
@@ -1565,7 +1602,7 @@ mod table_tests {
     /// Methods of the list table that a list written down may keep as they
     /// are: they do not touch the list's host side, or only for PIX (a
     /// front list has no host list, so its markers are logged only).
-    fn kept_as_is() -> [*const (); 6] {
+    fn kept_as_is() -> [*const (); 7] {
         [
             super::super::list_query as *const (),
             super::super::list_release as *const (),
@@ -1573,6 +1610,8 @@ mod table_tests {
             super::super::list_type as *const (),
             super::super::ignored_state as *const (),
             super::super::driver_hint as *const (),
+            // CPU log only. This call does not touch the host command list.
+            super::super::insert_timing_marker as *const (),
         ]
     }
 

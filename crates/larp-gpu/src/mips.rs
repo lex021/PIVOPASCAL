@@ -861,6 +861,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let mut pending = None;
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -870,8 +871,9 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        pending = advance(&mut m.store, handle, r);
     });
+    settle_change(handle, pending);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1055,6 +1057,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    let mut retry = None;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1118,9 +1121,12 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        retry = Some((handle, advance(&mut m.store, handle, r)));
         None
     });
+    if let Some((handle, pending)) = retry {
+        settle_change(handle, pending);
+    }
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1174,6 +1180,7 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let mut pending = None;
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1191,8 +1198,9 @@ pub fn landed(into: Destination, ok: bool) {
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        pending = advance(&mut m.store, handle, r);
     });
+    settle_change(handle, pending);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1504,10 +1512,29 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+fn advance(store: &mut Store, handle: u64, r: &mut Record) -> Option<Arc<Hosted>> {
+    while let Some(c) = r.changes.front().filter(|c| c.issued && c.open == 0) {
+        // Do not publish a replacement until the allocation actually succeeded.
+        // Leave the entire FIFO intact across the unlocked allocation.
+        if r.shown_whole && !c.found && let Some(h) = &c.hosted && !h.settled() {
+            return Some(h.clone());
+        }
         let Some(c) = r.changes.pop_front() else { break };
         complete(store, handle, r, c);
+    }
+    None
+}
+
+// Adapted from Vodka 0585b408: allocate outside the registry lock.
+fn settle_change(handle: u64, mut next: Option<Arc<Hosted>>) {
+    while let Some(h) = next {
+        let _ = h.texture(crate::texevents::Maker::Drain);
+        // Recheck the generation and the actual FIFO head. A different
+        // worker may have finished it, freed the handle or queued more work.
+        next = with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).ok()?;
+            advance(&mut m.store, handle, r)
+        });
     }
 }
 
@@ -1520,6 +1547,12 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    if hosted.unmade() {
+        if c.found && let Some(name) = c.name {
+            store.release(name, &hosted);
+        }
+        return;
+    }
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -1597,6 +1630,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // Never trade a complete resident chain for a partial array or missing retained mip.
+    if !whole && r.shown_whole {
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));

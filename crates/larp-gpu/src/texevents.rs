@@ -611,6 +611,10 @@ impl Hosted {
             .map(|(texture, _)| texture)
     }
 
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
+    }
+
     /// The texture if it was made.
     pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
         self.made.get()?.as_ref().map(|(texture, _)| texture)

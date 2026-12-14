@@ -628,6 +628,9 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     count(FAULTED, 1);
     // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
     // by this thread under the feed's lock.
+    // A failed fast copy may leave spare capacity partially uninitialized.
+    // Initialize it before exposing a slice to the fallback reader.
+    unsafe { std::ptr::write_bytes(dst, 0, len) };
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -825,10 +828,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = append_taken(&mut self.scratch, from, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -976,7 +976,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     if check_on() {
         return false;
     }
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = published_range(&RANGE);
     if stop == 0 {
         return false;
     }
@@ -1084,6 +1084,41 @@ impl Pending {
     }
 }
 
+// Vodka 0585b408 (GPL-3.0). Each individual queue already follows submission order.
+fn append_taken(scratch: &mut Vec<u8>, src: usize, len: usize) -> usize {
+    let off = scratch.len();
+    scratch.reserve(len);
+    // SAFETY: `reserve(len)` guarantees at least `len` spare bytes at `off`,
+    // and `take` always initializes all `len` bytes before `set_len`.
+    unsafe {
+        let dst = scratch.as_mut_ptr().add(off);
+        take(src, dst, len);
+        scratch.set_len(off + len);
+    }
+    off
+}
+
+fn published_range(range: &[AtomicU64; 2]) -> (usize, usize) {
+    let end = range[1].load(Ordering::Acquire);
+    if end == 0 {
+        return (0, 0);
+    }
+    (range[0].load(Ordering::Relaxed) as usize, end as usize)
+}
+
+fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
+    let mut sources = usize::from(!into.is_empty());
+    for q in queues {
+        if !q.is_empty() {
+            sources += 1;
+            into.extend(q);
+        }
+    }
+    if sources > 1 {
+        into.sort_unstable_by_key(|x| seq(x));
+    }
+}
+
 fn take_all(number: u64, queued: &mut Vec<Queued>, pending_small: bool) -> usize {
     let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
         shards().iter().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner())).collect();
@@ -1094,14 +1129,7 @@ fn take_all(number: u64, queued: &mut Vec<Queued>, pending_small: bool) -> usize
         take_queued_pieces(&q, |entry| (entry.arena, entry.pieces), |arena| shard.staging.taken(arena, number));
         queues.push(q);
     }
-    let mut any = false;
-    for q in queues {
-        any |= !q.is_empty();
-        queued.extend(q);
-    }
-    if any || queued.len() > 1 {
-        queued.sort_unstable_by_key(|q| q.seq);
-    }
+    merge_in_seq(queued, queues, |q| q.seq);
     // The caller holds FEED while this function holds every shard. Clearing
     // here makes the snapshot atomic with respect to both queue paths: a new
     // writer can set QUEUED again only after one of those locks is released.
@@ -1375,7 +1403,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     }
     let end = address.saturating_add(len);
     // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, stop) = published_range(&RANGE);
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
@@ -1455,7 +1483,7 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = published_range(&RANGE);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -2971,6 +2999,39 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_taken_copies_into_spare_capacity_preserving_prefix() {
+        let mut scratch = Vec::with_capacity(64);
+        scratch.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        let src = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let off = append_taken(&mut scratch, src.as_ptr() as usize, src.len());
+        assert_eq!(off, 3);
+        assert_eq!(scratch, [0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    }
+
+    #[test]
+    fn heap_range_is_unavailable_until_the_end_is_published() {
+        let bounds = [AtomicU64::new(0), AtomicU64::new(0)];
+        bounds[0].store(0x7400000, Ordering::Release);
+        assert_eq!(published_range(&bounds), (0, 0));
+        bounds[1].store(0x7500000, Ordering::Release);
+        let (base, end) = published_range(&bounds);
+        assert_eq!(end, 0x7500000);
+        assert_eq!(0x7400020 - base, 32);
+    }
+
+    #[test]
+    fn merge_in_seq_preserves_single_source_order_and_merges_multiple() {
+        let mut single: Vec<(u64, u8)> = Vec::new();
+        merge_in_seq(&mut single, [vec![(10, 1), (20, 2), (30, 3)], vec![]], |x| x.0);
+        assert_eq!(single, [(10, 1), (20, 2), (30, 3)]);
+
+        let mut multi = vec![(10, 1), (30, 3)];
+        merge_in_seq(&mut multi, [vec![(20, 2)], vec![(5, 0), (25, 4)]], |x| x.0);
+        assert_eq!(multi, [(5, 0), (10, 1), (20, 2), (25, 4), (30, 3)]);
+    }
+
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

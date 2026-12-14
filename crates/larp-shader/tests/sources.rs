@@ -195,7 +195,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
         ("emit/lower.rs", ".bvh(inst, b, i)"),
-        ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
+        ("emit/lower.rs", "self.indexed_read(c, index, regs)"),
         ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
         ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
