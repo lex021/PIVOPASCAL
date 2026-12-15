@@ -17,9 +17,8 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). An arena made by a thread that another
-//! thread's arena overtook meanwhile is a spare. Idle spares go back
-//! after the load ([`Staging::trim`]).
+//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
+//! thread that another thread's arena overtook meanwhile is a spare.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -33,8 +32,9 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+/// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
+const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -49,8 +49,8 @@ pub(crate) struct Piece {
 }
 
 /// One arena of upload memory.
-struct Arena {
-    buffer: ID3D12Resource,
+struct Arena<B = ID3D12Resource> {
+    buffer: B,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -73,18 +73,14 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        if !self.reusable(finished) {
-            self.idle_since = None;
-            return false;
-        }
-        now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
 }
 
 /// A user's arenas.
-pub(crate) struct Staging {
+pub(crate) struct Staging<B = ID3D12Resource> {
     // Keep indices stable while queued pieces still refer to them.
-    arenas: Vec<Option<Arena>>,
+    arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -96,7 +92,39 @@ pub(crate) struct Staging {
 // SAFETY: the arenas' mappings are written only by the holder of the
 // `Staging` (each user keeps it behind its own lock); D3D12 objects are
 // free-threaded.
-unsafe impl Send for Staging {}
+unsafe impl<B: Send> Send for Staging<B> {}
+
+impl<B> Staging<B> {
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut idle = 0usize;
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
+        }
+        released
+    }
+}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
@@ -117,10 +145,6 @@ impl Staging {
         }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
-            if let Some(i) = best_tail(self.arenas.iter().map(|a| a.as_ref().map(|a| a.used)), piece) {
-                self.current = Some(i);
-                return Ok(self.cut_current(piece));
-            }
             let finished = crate::host::finished();
             let free = self
                 .arenas
@@ -171,17 +195,13 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
-        let want = match self.cut(len) {
-            Ok(piece) => return Ok(piece),
-            Err(want) => want,
-        };
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
                 *made = Some(m);
-                Err(want)
+                self.cut(len)
             }
-            None => Err(want),
+            None => self.cut(len),
         }
     }
 
@@ -212,83 +232,6 @@ impl Staging {
             usage.sent_in = usage.sent_in.max(number);
         }
     }
-
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
-    #[cfg(test)]
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        self.trim_with_pressure(finished, now, false)
-    }
-
-    pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        let mut idle = 0;
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            let Some(arena) = slot.as_mut() else { continue };
-            let current = Some(i) == self.current;
-            let expired = arena.usage.expired(finished, now);
-            let reusable = arena.usage.reusable(finished);
-            if release_arena(expired, current, pressure)
-                || excess_idle(reusable, current, idle)
-            {
-                released.push(slot.take().unwrap().buffer);
-                if Some(i) == self.current {
-                    self.current = None;
-                }
-            } else if reusable && !current {
-                idle += 1;
-            }
-        }
-        while self.arenas.last().is_some_and(Option::is_none) {
-            self.arenas.pop();
-        }
-        released
-    }
-}
-
-fn best_tail(used: impl Iterator<Item = Option<u64>>, piece: u64) -> Option<usize> {
-    used.enumerate().filter_map(|(i, used)| {
-        let tail = ARENA.saturating_sub(used?);
-        (tail >= piece).then_some((tail, i))
-    }).min().map(|(_, i)| i)
-}
-
-#[test]
-fn upload_tail_reuse_prefers_the_smallest_available_tail() {
-    let used = [Some(ARENA), Some(ARENA - 32), None, Some(ARENA - 16)];
-    assert_eq!(best_tail(used.into_iter(), 16), Some(3));
-    assert_eq!(best_tail(used.into_iter(), 32), Some(1));
-    assert_eq!(best_tail(used.into_iter(), 48), None);
-}
-
-fn excess_idle(reusable: bool, current: bool, idle: usize) -> bool {
-    reusable && !current && idle >= MAX_IDLE_ARENAS
-}
-
-#[test]
-fn idle_cap_never_releases_current_or_inflight_arena() {
-    assert!(excess_idle(true, false, MAX_IDLE_ARENAS));
-    assert!(!excess_idle(false, false, MAX_IDLE_ARENAS));
-    assert!(!excess_idle(true, true, MAX_IDLE_ARENAS));
-    assert!(!excess_idle(true, false, MAX_IDLE_ARENAS - 1));
-}
-
-fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {
-    expired && (!current || pressure)
-}
-
-#[test]
-fn upload_pressure_can_release_only_finished_idle_current_arena() {
-    assert!(!release_arena(false, true, true));
-    assert!(!release_arena(true, true, false));
-    assert!(release_arena(true, true, true));
-    assert!(release_arena(true, false, false));
-    let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: Some(0) };
-    assert!(!usage.expired(2, IDLE_MS));
-    assert_eq!(usage.idle_since, None);
-    assert!(!usage.expired(3, IDLE_MS));
-    assert!(usage.expired(3, 2 * IDLE_MS));
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -300,50 +243,13 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
-/// Allocates CPU-written, GPU-read staging memory.
-///
-/// Under Wine/Proton (`on_wine == true`) while local card memory stays within
-/// the placeable budget (`within_budget() == true`, i.e. `cardmem::may_place`,
-/// `<= 80%` of the active local VRAM budget), prefers a card-mapped buffer
-/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` / ReBAR, matching `host::scratch_buffer` and
-/// `descriptor::host`) and falls back to a standard `UPLOAD` buffer when
-/// unavailable or out of VRAM. In vkd3d-proton (`libs/vkd3d/memory.c`), once
-/// any buffer is allocated on `GPU_UPLOAD_HEAP`, automatic `UPLOAD -> ReBAR`
-/// promotion is disabled (`has_used_gpu_upload_heap = 1`) and subsequent
-/// `UPLOAD` allocations lose `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT`; requesting
-/// `card_mapped_buffer` directly keeps write-only staging arenas in ReBAR VRAM
-/// instead of stranding upload reads across PCIe, while the `cardmem::may_place`
-/// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
-/// once local usage nears budget.
-///
-/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
-/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
-/// verified.
-fn allocate_staging<T>(
-    on_wine: bool,
-    within_budget: impl FnOnce() -> bool,
-    try_card: impl FnOnce() -> Option<T>,
-    try_upload: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    if on_wine && within_budget() {
-        try_card().or_else(try_upload)
-    } else {
-        try_upload()
-    }
-}
-
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = allocate_staging(
-            crate::host::on_wine(),
-            || crate::cardmem::may_place(bytes),
-            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
-            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
-        )?;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -369,95 +275,46 @@ mod tests {
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
         usage.waiting = 0;
-        usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
-        let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(11, 0));
+        assert!(!usage.expired(12, 100));
+        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
+        assert!(usage.expired(12, 100 + IDLE_MS));
     }
 
     #[test]
-    fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
-        let mut fallback_called = false;
-        let got = allocate_staging(
-            true,
-            || true,
-            || Some("card_mapped"),
-            || {
-                fallback_called = true;
-                Some("upload")
-            },
-        );
-        assert_eq!(got, Some("card_mapped"));
-        assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
-
-        let got = allocate_staging(true, || true, || None, || Some("upload"));
-        assert_eq!(got, Some("upload"));
-
-        let got: Option<&str> = allocate_staging(true, || true, || None, || None);
-        assert_eq!(got, None);
-
-        // Over local VRAM budget under Wine: must skip card-mapped and stay on host UPLOAD.
-        let mut card_called = false;
-        let got = allocate_staging(
-            true,
-            || false,
-            || {
-                card_called = true;
-                Some("card_mapped")
-            },
-            || Some("upload"),
-        );
-        assert_eq!(got, Some("upload"));
-        assert!(!card_called, "over-budget Wine path must not try card-mapped allocation");
-
-        // Native Windows: must neither query the Wine budget gate nor try card-mapped.
-        let mut budget_called = false;
-        let mut card_called = false;
-        let got = allocate_staging(
-            false,
-            || {
-                budget_called = true;
-                true
-            },
-            || {
-                card_called = true;
-                Some("card_mapped")
-            },
-            || Some("upload"),
-        );
-        assert_eq!(got, Some("upload"));
-        assert!(!budget_called, "native Windows path must not query the Wine budget gate");
-        assert!(!card_called, "native Windows path must not try card-mapped allocation");
-    }
-
-    #[test]
-    #[ignore = "requires D3D12 upload buffers"]
-    fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
-        let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
-        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        for _ in 1..ARENA / ARENA_PIECE_MOST {
-            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
-            staging.taken(piece.arena, 7);
-        }
-        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        assert_eq!(first.arena, Some(0));
-        assert_eq!(active.arena, Some(1));
-
-        assert!(staging.trim(7, IDLE_MS).is_empty());
-        staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
-        assert_eq!(released.as_slice(), &[first.buffer]);
+    fn trim_evicts_excess_idle_arenas_and_pops_trailing_none() {
+        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting, sent_in, idle_since },
+            })
+        };
+        let mut staging = Staging {
+            arenas: vec![
+                None,
+                make_arena(1, 1, 5, Some(0)),
+                make_arena(2, 0, 11, Some(0)),
+                make_arena(3, 0, 5, Some(0)),
+                make_arena(4, 0, 5, Some(0)),
+                make_arena(5, 0, 5, Some(IDLE_MS)),
+                make_arena(6, 0, 5, Some(IDLE_MS)),
+                make_arena(7, 0, 5, Some(IDLE_MS)),
+                make_arena(8, 0, 5, Some(IDLE_MS)),
+                make_arena(9, 0, 5, Some(IDLE_MS)),
+                make_arena(10, 0, 5, Some(IDLE_MS)),
+                None,
+            ],
+            current: Some(3),
+            name: "test upload",
+            made: |_, _| {},
+        };
+        let released = staging.trim(10, IDLE_MS + 1);
+        assert_eq!(released, vec![4, 9, 10]);
+        assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
-        staging.taken(active.arena, 9);
-        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
-        assert_eq!(staging.arenas.len(), 2);
-        assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+        assert!(staging.arenas[4].is_none());
     }
 }

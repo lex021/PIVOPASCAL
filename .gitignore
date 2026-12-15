@@ -1,25 +1,35 @@
-/target
-**/*.rs.bk
+/target/
+/dist/
+/Run-Bench.ps1
+node_modules/
+/apps/launcher/src-tauri/target/
+/apps/launcher/dist/
+/launcher/src-tauri/target/
+/launcher/dist/
 
-# Python bytecode from the tool test suites (tools/*/test_*.py)
-__pycache__/
-*.pyc
-
-# Prevent accidental commits of game, Windows, driver, or local runtime files
-*.exe
+*.log
+*.part
+*.zip
 *.dll
+*.exe
+*.pdb
+*.dmp
+*.mdmp
 *.rpf
 *.xvd
-*.dxil
-*.log
-*.cab
-*.msi
-.xwin-cache/
-linux.env
-*.local.env
+*.xs
 
-# Local devenv / direnv state
-.devenv*
-.direnv/
-devenv.local.nix
-devenv.local.yaml
+# Local runtime downloads and game-derived data.
+/D3D12/
+/dlss/
+/fsr/
+/streamline/
+/sdl3-license.txt
+/.cache/
+/cache/
+/data/
+/dumps/
+/game/
+/logs/
+/saves/
+/storage/

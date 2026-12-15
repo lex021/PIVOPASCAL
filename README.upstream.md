@@ -1,199 +1,308 @@
-# LarpCity (`larp`)
+# VODKA for GTX 10 (Pascal)
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+**English** · [Português](README.pt-BR.md) · [Español](README.es.md) · [Русский](README.ru.md) · [简体中文](README.zh-CN.md)
 
-**LarpCity** is a modified version of VIctory, a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.
+VODKA is a Windows x64 fork of `larp`, an Xbox Series compatibility layer. **This fork lets it run on NVIDIA GeForce GTX 10 cards (Pascal)**, which lack three features the layer needs: mesh shaders, shader barycentrics and inline ray tracing (DXR 1.1). It is VODKA v0.5.5 plus the GTX 10 fallbacks described below.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**This repository contains no game files, game code, game assets, saves, caches or proprietary SDK binaries.** You supply your own copy of the Xbox Series title. The project is not affiliated with or endorsed by the game's developer or publisher.
 
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
->
-> **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+**Status: tested on one PC only** (GTX 1080 8 GB, driver 582.78, Core i5-12400F, 32 GB RAM, Windows 11, Series S profile). It was played there for hours. Other GTX 10 cards should take the same path, but nobody has tried them yet. Reports are welcome in Issues.
 
 ---
 
-## Documentation Hub
+## What to expect on a GTX 1080
 
-| Guide | What It Covers |
+| | Measured on the test PC |
 |---|---|
-| **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, larp Launcher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
-| **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
-| **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
-| **[Frame Generation](docs/frame-generation.md)** | Which generator works on which card, and the OptiScaler + MFG Unlocker setup for RTX 20/30 (2x–6x; method by maraciuca and ProcyonVan) |
-| **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| Frame rate, light scenes | about 24–30 FPS |
+| Frame rate, busy scenes | about 16–25 FPS |
+| First start (empty shader cache) | about 20 minutes, once |
+| Later starts | from 12 seconds to about a minute |
 
----
+These are real rendered frames: Series S profile, 1920×1080 output, FSR upscaling in performance mode. FSR frame generation 2× doubles the frames shown and costs about 4 ms per real frame.
 
-## <a name="original-stock-source-vs-enhanced-fork"></a>Original Stock Source (CNF) vs. LarpCity
+- **Ray-traced effects are off.** Every ray misses, so there are no ray-traced shadows or occlusion. The passes still run and write a defined result.
+- **Video memory:** Series S used about 6.5–6.7 GB of the 8 GB card. The fallback itself takes about 900 MB of it.
+- **RAM:** the process used about 20 GB. A large page file helps (VODKA's PC Setup asks for a commit limit of at least 36 GB).
 
-Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our enhanced build, the one this README describes) are preserved in this repository:
+## Play it, step by step
 
-| Version | Branch / Release | Direct Source ZIP |
+No programming needed, and nothing to run as administrator. Nothing is installed: the program, what it downloads, your saves and the shader cache all stay in one folder.
+
+### What you need
+
+- A GTX 10 card and a recent NVIDIA driver. 8 GB was tested; cards with less memory are untested.
+- Windows 10 or 11, 64-bit (only Windows 11 was tested). 32 GB of RAM was tested, and the game used about 20 GB of it. With 16 GB, keep Windows' page file at its default (*System managed size*) and keep at least 20 GB free on drive C:, or the game can close when memory runs out.
+- The [Microsoft Visual C++ 2015–2022 x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). Most PCs have it already; the start script tells you if yours does not.
+- Your own copy of the game's **Xbox Series** version, as files in a folder on this PC: the folder with `MicrosoftGame.config` in it. The PC version of the game does not work with this.
+- About 6 GB free on the drive of the folder you choose below (the shader cache takes about 5 GB), and an internet connection the first time.
+
+### Steps
+
+1. Open [Releases](https://github.com/CrazzyScorpion/vodka-gtx10/releases) and, under **Assets** of the newest release, click **`vodka-gtx10-win64.zip`**. Not **Source code (zip)**: that one has no `vodka.exe`.
+2. Right-click the zip, choose **Properties**, tick **Unblock** at the bottom and click **OK**. Then Windows does not block the files inside it. If there is no **Unblock**, skip this step.
+3. Right-click the zip, choose **Extract All…**, pick a folder of your own such as `C:\Games\vodka-gtx10` and click **Extract**. Not inside the game's folder, not in `C:\Program Files` (the program writes into its own folder), and not in a Desktop or Documents folder that OneDrive backs up.
+4. Open that folder and double-click **`start-gtx10.cmd`**. If Windows shows **Windows protected your PC**, click **More info**, then **Run anyway** (that happens when step 2 was skipped). A black window opens. The first time, it:
+   - downloads the Direct3D 12 runtime, FSR and SDL3 from their makers and checks them;
+   - asks for the game (`Choose the game: in the window that opens, go to the game's folder and open MicrosoftGame.config.`). In the window that opens, go to the game's folder and open **`MicrosoftGame.config`** (Windows may show it as *MicrosoftGame*). The script finds the game's `.exe` from it and remembers it in `game-path.txt`;
+   - writes the settings that were tested on a GTX 1080 (see the next section).
+5. Wait. **The first start builds shaders for about 20 minutes** on the test PC's 6-core CPU, longer with fewer cores, while the start screen shows. It is not frozen: Task Manager (**Ctrl+Shift+Esc**) shows `vodka.exe` busy. Later starts take from about 12 seconds to about a minute.
+6. Play. **F10** opens the settings and **F9** shows the frame rate. Leave the black window open while you play: closing it closes the game. You can minimize it. After you quit, press a key to close it.
+
+### The settings it starts with
+
+| Setting | Where to change it | Value | Why |
+|---|---|---|---|
+| Console profile | fixed by the script | Series S | Series X ran out of the 8 GB card's memory in testing |
+| Output size | `start-gtx10.cmd` | 1920×1080 | |
+| **Upscaler**, **Upscaler mode**, **Upscaler sharpening** | F10, **Picture** | FSR, performance, 0.3 | |
+| **Frame generation**, **Frame generator** | F10, **Picture** | 2x, FSR | Doubles the frames shown and costs about 4 ms per real frame. Turn it off if the controls feel slow |
+| **Frame-rate cap** | F10, **Picture** | 60 | |
+| **Texture detail** | F10, **Picture** | 1 level down | Leaves room in the card's memory |
+| **HDR10** | F10, **Picture** | off | |
+| **Global illumination quality** | F10, **Untested** | medium | *low* showed flickering dark patches |
+| **Object detail distance**, **Grass detail distance** | F10, **Untested** | 0.75, 0.5 | |
+| **Sun shadow quality**, **Soft shadows**, **Reflection quality**, **Volumetrics quality**, **Subsurface scattering** | F10, **Untested** | low | |
+| **Ray-traced sun shadows** and **local shadows**; **moving shadows** and **distant lights** | F10, **Untested** | low; off | Rays always miss on these cards |
+
+In F10, **Left** and **Right** switch between its pages. F10 keeps what you change in `data\<title id>\settings.ini` (`<title id>` is a folder with an 8-character name). The script writes that file only when there is none: delete it, and the next start writes these settings again.
+
+The output size and one more launch setting are in `start-gtx10.cmd`. To change one, right-click `start-gtx10.cmd` and choose **Edit** (on Windows 11, first **Show more options**). Delete `rem ` at the start of its line and save with **Ctrl+S**:
+
+- `set LARP_RESOLUTION=2560x1440`: another output size. It must be one of 3840x2400, 3840x2160, 2560x1600, 2560x1440, 1920x1200, 1920x1080, 1680x1050, 1664x936, 1280x800 or 1280x720; other sizes are ignored.
+- `set LARP_MESH_WINDOWS=12`: for a card with less than 8 GB; it frees about 400 MB of the card's memory.
+
+Your saves are in `data\`, the shader cache in `cache\` and the log in `logs\play.log`. Moving the whole folder keeps them. Outside the folder, the NVIDIA driver keeps its own shader cache, as for any game. On a PC with two graphics cards, the script also sets Windows' graphics preference for `vodka.exe` to the NVIDIA card (**Settings > System > Display > Graphics**). Run as administrator, `vodka.exe` also adds a profile to the NVIDIA driver's settings that gives its shaders a larger heap. The tested GTX 1080 played for hours without it, so the script does not ask for administrator rights (see "Something goes wrong?").
+
+## Build it yourself
+
+For developers, and for anyone who wants to check the code before running it.
+
+### 1. What you need
+
+- What "Play it, step by step" lists.
+- [Rust](https://rustup.rs/) and Visual Studio Build Tools with the **C++ x64** workload and the **Windows SDK**. The SDK brings `dxc.exe`, which compiles the replacement shaders. The Rust version is pinned in `rust-toolchain.toml`, and rustup installs it by itself.
+- [Git](https://git-scm.com/).
+
+### 2. Build
+
+```powershell
+git clone -b gtx10 https://github.com/CrazzyScorpion/vodka-gtx10
+cd vodka-gtx10
+cargo build --release --locked -p larp
+```
+
+This makes `target\release\vodka.exe` and the replacement shaders in `target\shader-replace\`. They include `target\shader-replace\no-rt\`, the shadow passes without ray tracing that a GTX 10 card needs.
+
+### 3. Make a folder to play from
+
+Choose a writable folder **outside** your game folder and outside the source checkout:
+
+```powershell
+$play = 'F:\vodka-gtx10'
+New-Item -ItemType Directory -Force "$play\scripts" | Out-Null
+Copy-Item target\release\vodka.exe, start-gtx10.cmd $play
+Copy-Item scripts\get-runtimes.ps1, scripts\start-gtx10.ps1 "$play\scripts"
+Copy-Item -Recurse target\shader-replace $play
+```
+
+Then double-click `start-gtx10.cmd` in that folder, as in step 4 of "Play it, step by step".
+
+### 4. Start it without the script
+
+What `start-gtx10.cmd` does, by hand:
+
+```powershell
+cd F:\vodka-gtx10
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\scripts\get-runtimes.ps1 -Components D3D12,FSR,SDL3
+$env:LARP_FSR_PATH   = Join-Path $PWD.Path 'fsr'
+$env:LARP_RESOLUTION = '1920x1080'
+Start-Process .\vodka.exe -NoNewWindow -Wait `
+  -ArgumentList 'run', '"F:\Games\Xbox Series Title\game_scarlett_master.exe"', '--execute', '--console', 'series-s', '--', '-skipToIIS' `
+  -RedirectStandardOutput play.log -RedirectStandardError play-errors.log
+```
+
+- Replace the game path with your own.
+- `Set-ExecutionPolicy -Scope Process` lets this one PowerShell window run the script.
+- `get-runtimes.ps1` downloads the Direct3D 12 Agility SDK runtime (required), FidelityFX FSR (upscaling and frame generation) and SDL3 (DualShock and DualSense pads), and checks their SHA-256 hashes. DLSS, Streamline and MFG-Unlocker need an RTX card, so leave them out.
+- `--console series-s` is required on these cards, because the default is Series X, which ran out of the 8 GB card's memory in testing.
+- Leave out `-skipToIIS` to keep the intro video.
+- `play-errors.log` gets the layer's messages, warnings and errors; `play.log` only its first lines.
+- Saves and the shader cache go to `%LOCALAPPDATA%\larp\`, and the settings start at VODKA's defaults. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other folders.
+
+### The GUI launcher
+
+VODKA's launcher (`vodka-launcher.exe`, built by `scripts\build-release.ps1`, which also needs Node.js and pnpm) was **not tested** on a GTX 10 card. Reading its code, nothing in it blocks these cards. Two warnings if you use it:
+
+- **Do not accept its update offer.** It installs upstream VODKA, which has no GTX 10 support.
+- Use one way to start the game per cache folder. The launcher sets other variables, and changing between the two makes the next start describe its pipelines again, which takes a while once.
+
+## Something goes wrong?
+
+| What you see | What to do |
+|---|---|
+| "Windows protected your PC" | Click **More info**, then **Run anyway**. Or unblock the zip before you extract it (step 2 of "Play it, step by step"). |
+| The black window says `The zip is not extracted` | Close it, right-click the zip, choose **Extract All…** and start `start-gtx10.cmd` from the folder that makes. |
+| The black window says the Visual C++ runtime is missing | Install it from [this link](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start again. |
+| The black window says the folder cannot be written to, or that its path has `[` or `]` | Extract the zip into a folder of your own, such as `C:\Games\vodka-gtx10`: not in `C:\Program Files`, and with no `[` or `]` in its path. |
+| The download fails | Check the internet connection and start `start-gtx10.cmd` again. |
+| It cannot find the game, or says there is no `MicrosoftGame.config` | Choose the folder of the game's Xbox Series version, the one with `MicrosoftGame.config` in it. The PC version does not work. To choose the game again later, delete `game-path.txt`. |
+| The black window says `Windows did not let vodka.exe start` | An antivirus or Smart App Control (Windows 11) blocked it. An antivirus can be told to allow `vodka.exe`. Smart App Control blocks programs that are not signed, as this one is not, and while it is on this build cannot run. |
+| A laptop, or two graphics cards, and the game is very slow | In **Settings > System > Display > Graphics**, `vodka.exe` must be on **High performance** (the NVIDIA card). The script sets this, but check it. |
+| It closes at once, or `logs\play.log` says no D3D12 device | `D3D12\D3D12Core.dll` must sit beside `vodka.exe`. Delete the `D3D12` folder and start again: the script downloads it again. |
+| The game closes while you play, and `logs\play.log` says `device removed` | Give `vodka.exe` the NVIDIA profile, once: open **Start**, type `cmd`, right-click **Command Prompt**, choose **Run as administrator**, then type the path of the folder's `vodka.exe` followed by `nvprofile`, for example `"C:\Games\vodka-gtx10\vodka.exe" nvprofile`, and press Enter. It answers with a line that says the setting is set or written. The original VODKA's launcher does this before each start; the tested GTX 1080 did not need it. |
+| It stops at the start and `logs\play.log` names `shader-replace` | The `shader-replace` folder, with its `no-rt` folder, must sit beside `vodka.exe`. Extract the zip again. |
+| Light shadows are missing | `shader-replace\no-rt\` is missing. Extract the zip again. |
+| The first start takes very long | That is normal: about 20 minutes once on a 6-core CPU, longer with fewer cores. It also happens again after a driver update. |
+| No FSR in the settings | The `fsr` folder must sit beside `vodka.exe`. Delete it and start again: the script downloads it again. Without the script, also set `LARP_FSR_PATH` to it, as in "Start it without the script". |
+| PowerShell says running scripts is disabled | Only without `start-gtx10.cmd`: run `Set-ExecutionPolicy -Scope Process Bypass -Force` in the same window, then the script again. |
+| A DualShock or DualSense pad does nothing | `SDL3.dll` must sit beside `vodka.exe`. Xbox pads work without it. |
+| Spiky or missing triangles | Do not set `LARP_MESH_WINDOW_MIB` below 32 (see below). Otherwise, open an issue with `logs\play.log`. |
+| Stutter or out of video memory on a card under 8 GB | Untested. Use `LARP_MESH_WINDOWS=12` (see "The settings it starts with"), which frees about 400 MB, and close overlays and browsers. |
+
+When you report a problem, say which card, driver, Windows version and console profile you used, and attach `logs\play.log`, or `logs\play-previous.log` if you have started the game again since the problem: it keeps the log of the game before. Without the script, attach `play.log` and `play-errors.log`.
+
+## How it works
+
+On a card without these features, VODKA chooses the fallbacks by itself. Each one is chosen by what the card reports, not by its name.
+
+- **Mesh shaders run as compute.** A mesh program is translated as a compute shader that writes its vertices and triangles to a buffer. A pass-through vertex shader of the layer then draws them. Runs are recorded in batches: all of a batch's dispatches, one barrier, then all its draws. Indirect runs, whose size only the card knows, each get a window of a reserved (tiled) buffer.
+- **The hybrid path.** A mesh program whose lanes work independently is translated twice instead: a small compute pass that writes only an index buffer, and the program itself as a vertex shader, drawn indexed. Programs that cannot use it keep the full compute path.
+- **Barycentrics through a geometry stage.** Pixel shaders that read `SV_Barycentrics` or call `attributeAtVertex` read stand-in inputs instead. A geometry shader of the layer writes them, or the pass-through vertex shader behind a mesh program does.
+- **Ray tracing below DXR 1.1.** No program is translated with ray queries. Each node test of a ray's walk misses, and the replacement shadow shaders use their `no-rt` builds.
+- **Speed work for these cards:**
+  - Tables the shaders read at every access live in the card's memory when the CPU cannot map it (no Resizable BAR or GPU upload heaps).
+  - One dispatch writes a batch's draw headers.
+  - Mesh outputs are stored in columns, so a wave's stores land side by side.
+  - Compute programs read the view-shift table through a heap view.
+  - On these cards, pixel and vertex programs read constants as 16-byte rows.
+
+This fork is meant for GTX 10 cards. **On an RTX card, use [upstream VODKA](https://github.com/skuza-oss/vodka).** A few of the changes also apply to other cards: compute programs read view shifts through a table, and card tables are used wherever GPU upload heaps are missing. They were tested only on the GTX 1080.
+
+### Switches
+
+You need none of these to play. Each one is read when the game starts.
+
+| Variable | Default | What it does |
 |---|---|---|
-| **LarpCity (Recommended)** | [`main`](https://github.com/larpcity/larp/tree/main) / [**Latest Release**](https://github.com/larpcity/larp/releases/latest) | [Download LarpCity Source (.zip)](https://github.com/larpcity/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` by CNF (`1c2a608`)** | [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/larpcity/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| `LARP_MESH_VS_MODE` | on | `0` turns the hybrid path off: every mesh program then runs as full compute. |
+| `LARP_MESH_WINDOWS` | 24 | Windows for indirect mesh runs, 0 to 256. Each window takes `LARP_MESH_WINDOW_MIB` of video memory. |
+| `LARP_MESH_WINDOW_MIB` | 32 | Memory behind each window: 1, 2, 4, 8, 16 or 32 MiB. A run that writes more loses the rest of its triangles. The largest run seen in play wrote 30 MiB. |
+| `LARP_MESH_BATCH` | on | `0` records each mesh run by itself. Use it to rule batching in or out when you look for a bug. |
+| `LARP_CARD_TABLES` | on* | `0` keeps the shader tables in upload memory, as upstream does. *On only where the CPU cannot map the card's memory. |
+| `LARP_MESH_COMPUTE` | off | `1` forces mesh shaders as compute on any card. For developers. |
+| `LARP_BARY_FALLBACK` | off | `1` forces the barycentrics stand-ins (and so mesh shaders as compute) on any card. For developers. |
+| `LARP_RT` | — | `0`, `false` or `no` turns inline ray queries off on any card, as on GTX 10. This is not upstream's `off`, which keeps the queries and gives them an empty scene. |
+| `LARP_BARY_WHY` | off | `1` prints why a pixel shader with too many inputs for the stand-ins was refused. |
+
+`LARP_BARY` and `LARP_VTX` also appear in the code. They are the semantic names of the stand-in shader inputs, not switches.
+
+## Building a release package
+
+`.\scripts\build-release.ps1` builds `vodka.exe` (with `-C target-cpu=x86-64-v3`, so the CPU needs AVX2) and the launcher, then packs `dist\vodka-win64.zip` with the `no-rt` shaders. It needs Node.js, pnpm and WebView2 for the launcher. See [VODKA's README](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#build-from-source) for the details. That build and the launcher were not tested on a GTX 10 card.
+
+The zip on Releases is made differently, without the launcher. Its `vodka.exe` comes from the command in "Build it yourself", step 2, as the tested build did. Beside it are `start-gtx10.cmd`, `scripts\` (`get-runtimes.ps1` and `start-gtx10.ps1`), `shader-replace\` with `no-rt\`, the READMEs, `CHANGELOG.md`, `LICENSE` and `licenses\`.
+
+Under GPL-3.0, if you publish a binary, publish the exact source it was built from alongside it.
+
+## Credits
+
+This work stands on other people's work. Here is who did what, and what this fork uses of it.
+
+**Code used**
+
+- **qhukz13**, pull request 2581: the two fallbacks the whole port grows from. Mesh programs are translated as compute and drawn through a pass-through vertex shader (`mesh_vs`). Barycentrics come from a geometry stage (`bary_gs`, `rect_bary_gs`). The PR also brought its tests and its shader-cache keying. It was ported by hand, renamed and extended here.
+- **timbot103**: an audit of pull requests 2580 and 2581. Its findings became fixes that are part of the ported code: the sink slot that draws nothing, the topology restored after a fallback draw, interpolation taken from the vertex shader, the barycentrics stage limited to triangles, and moved inputs placed in the lowest free register.
+- **kazmc99**, [larpcity/larp](https://github.com/larpcity/larp) pull request 1918: ray tracing below DXR 1.1 with every ray a miss, and shader replacements built without ray queries (`no-rt`). It was adapted to this tree. The PR's automatic lowering of the game's ray-tracing settings was not ported.
+
+**The bases this fork builds on**
+
+- **[VODKA](https://github.com/skuza-oss/vodka) by skuza**, v0.5.5: the tree this fork is based on, with everyone VODKA credits in [its README](https://github.com/skuza-oss/vodka/blob/v0.5.5/README.md#license-and-credits).
+- **[larpcity/larp](https://github.com/larpcity/larp)** and its contributors: the layer itself. The port was merged onto larp v1.3.0 before it moved to VODKA.
+- **[larp-amd](https://github.com/iceboerg00/larp-amd) by iceboerg00**: the tree where the fallbacks were first written as larp code.
+- **[VIctory-LITE](https://github.com/vix0e0e/VIctory-LITE) by vix0e0e**: the tree pull request 2581 was first hand-ported onto.
+- **[VIctory](https://github.com/Marvisak/VIctory) by Marvisak** and contributors: the original compatibility layer under all of these.
+- **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** (Community Enhanced larp) and its contributors, part of the larp base.
+
+**Ideas used**
+
+- Notes on GTX 10 mesh emulation ("meshemu") gave two ideas: running lane-independent mesh programs as vertex shaders (the hybrid path), and skipping empty indirect runs through ExecuteIndirect's count buffer. Who wrote those notes is not recorded here. If they are yours, open an issue and this credit will name you.
+
+**Studied, not used**
+
+- [gleb4456/LARP-no-rtx-fix](https://github.com/gleb4456/LARP-no-rtx-fix): its option that skips the far sun-shadow cascades was measured at about +0.7 FPS. It also let sunlight through walls in testing, so it is not in this build.
+- cgz12345/larp-nomesh-patch, Mikulovefirefly/VIctory-GTX1080Ti and DanShag/deVIant were read for comparison. This fork's mesh batching was written independently.
+
+**People and tools**
+
+- **CrazzyScorpion** (this repository) directed the work and ran every in-game test on the GTX 1080.
+- Most of the code was written with **Claude** (Anthropic), through Claude Code. That includes the hand-port of pull request 2581, the moves to larp and to VODKA, batches and windows, card tables, mesh headers, columns, view shifts, the fix that keeps mesh positions exact (without it, flickering black spots appeared on meshes) and the translator half of constants as rows.
+- **Codex** (OpenAI) wrote the layer half of constants as rows.
+- Parts of the window code and of the hybrid path came from earlier agent sessions in OpenCode and other tools, whose model is not always recorded.
+- **Microsoft**: the Direct3D 12 Agility SDK, the DirectX Shader Compiler, and the `windows` crate (used for the device checks of `vodka translate --pipelines`).
+
+## License
+
+GPL-3.0-or-later, like VODKA and larp. See [LICENSE](LICENSE). Third-party code keeps its own notices.
 
 ---
 
-## 5-Step Quick Start
+## For whoever wants to continue
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/larpcity/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+### First job: catch up with upstream
 
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
-3. **NVIDIA GPUs — Set Shader Heap once.** In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
-   ```powershell
-   .\bin\larp.exe nv-profile --mb 2048
-   ```
-   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+This fork is based on VODKA **v0.5.5**, and upstream has moved on since. The fallbacks live mostly in new files, plus hooks in the draw path, the pipeline builder and the translator. Porting them forward is mechanical but large. Expect conflicts in `draw.rs`, `pipeline/host.rs` and `lower.rs`. After the port, test in the game again.
 
----
+### Where the code is
 
-## Fast Self-Diagnosis (Most Common Issues)
-
-*(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
-
-| Symptom / Error | Cause & Fix |
-|---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | If the fault is in **`amdxc64.dll`** during shader compilation, update to the newest **Windows AMD** package from the **AMD Radeon [Test]** pre-release and clear `Larp\cache` before relaunching. See [release channels](docs/releases.md#channels). |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
-| **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/larpcity/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/larpcity/larp/releases/latest) and later releases** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
-
----
-
-## Reporting Bugs (`larp zip-logs`)
-
-If you hit an issue not covered above, generate a log archive. Before sharing, check file names and contents for personal information. The tool masks common Windows and Linux profile paths in text.
-
-```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
-```
-
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/larpcity/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
-
-For security issues, do **not** open a public issue with exploit details; see **[SECURITY.md](SECURITY.md)** for the private reporting path and download verification.
-
----
-
-## What's Added in LarpCity (Up to v1.1.11 / v1.1.11-amd)
-
-### Recent Release Highlights
-- **v1.1.11 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE from `v1.1.7`–`v1.1.10`):**
-  - **Hot Drawn-Pipeline Residency (`drawn-pipelines.txt`):** Records only the graphics pipelines actual draws use (zero hot-path lock contention, saved every 20 s and on exit) and keeps that hot subset resident from your 2nd launch onward — eliminating first-use driving hitches on 16–32 GB PCs without needing 64 GB RAM. Includes a built-in 4 GiB Windows commit-headroom OOM guard, `LARP_PRELOAD=1` skip, and `LARP_KEEP_DRAWN_PIPELINES=0` opt-out.
-- **v1.1.11-amd (AMD Radeon [Pre-release Test]):**
-  - Includes everything from `v1.1.9` + `v1.1.10` + `v1.1.11` (`#819` float null UAV, `drawn-pipelines.txt`, +12% FPS speedups, direct mouse camera, Series S 4K UI cap, auto TAA bypass with FSR, since reverted) **plus**:
-  - **Pixel-shader `WaveReadLaneFirst` heap-index scalarization (#906, `LARP_HEAP_FIRST_LANE=1` on Windows AMD):** targets remaining `0x887A0006` low-VA view-heap page faults on RDNA 2/3/4 (`#151`, `#636`, `#430`) without touching compute shaders.
-  - **AMD `amdxc64.dll` compiler-crash survival (#669, `LARP_COMPILER_GUARD=1`):** catches parallel compiler access violations (`#208`) on worker threads, records bad keys to `warm-bad.txt`, replaces the worker, and caps default AMD workers at 8.
-  - **Opt-in AMD Radeon Anti-Lag 2 (#671, `F10 -> antilag2` or `LARP_ANTILAG2=1`)** and **Windows-only `LARP_NO_LIVE_QUADS` gate (#1039)** fixing `#1087` rainbow glass/glow on RDNA 4 under Linux/Proton.
-- **v1.1.10 (Cache: NONE):**
-  - **Direct 1:1 mouse camera ON by default** for KBM (`LARP_MOUSE_CAMERA=stick` or `0`/`off` to restore right-stick emulation).
-  - **Series S 4K UI overlay swapchain cap (#1071)**, **Series X shorthand sub-4K presets & virtual-HUD UI pool fix (#1024)**, **automatic game TAA bypass with DLSS/FSR/DittoSR (#518, `LARP_KEEP_GAME_TAA=1` opt-out)** (since reverted: under DLSS/FSR/DittoSR the title runs its FidelityFX path instead of TAA2, so there is no second temporal pass to bypass; `taa` at `default` now keeps the title's own value and `LARP_KEEP_GAME_TAA` is gone), **Series S mode 7→6 TAA2 fallback & auto-detected `dlss\`/`fsr\` folders (#444)**, **built-in RTX 40/50 MFG Unlocker `2x`–`6x` (#640)**, **F10 Streamline/larp FG pacing switch (#503)**, **opt-in warmed graphics pipeline residency (#915, `LARP_KEEP_GRAPHICS_PIPELINES=1`, 64 GB+ RAM)**, **bounded parallel DXC builds (#531)**, and 14 maintainer-merged CPU/memory/stability fixes (`#768`, `#778`, `#805`, `#809`, `#911`, `#914`, `#934`, `#939`, `#940`, `#1095`, `#1096`, `#1106`, `#1111`, `#1127`).
-- **v1.1.9 (Cache: NONE):**
-  - **Measured RTX 3070 Ti A/B speedup:** **+12% median FPS** (`20.9 → 23.4`), **-20% p95** (`60.3 → 48.0 ms`), **-21% p99** (`66.6 → 52.7 ms`), **-41% longest spike** (`714.5 → 420.6 ms`) via once-per-submission buffer uploads, AVX2 shadow diffing, lock-free `RangeSet`, and DirectStorage scratch reuse (`#926`, `#899`, `#820`, `#811`, `#827`, `#868`, `#866`).
-  - **RTX 5090 / Blackwell world-entry crash fix (#819)** (typed null UAVs match float channel formats), **8–12 GB VRAM pressure relief (#887, #641 `LARP_KEPT_MIPS_MB=512`)**, stale DLSS history reset (`#590`), and opt-in `LARP_REFLEX_SLEEP=0` (`#871`, `#770`).
-- **v1.1.8 (Cache: NONE):**
-  - Progressive host RAM leak fixed (`#795`, `#826`), 5-second periodic stutters removed (`#464`, `#497`), audio stutter/crackle fixed (`#515`, `#860` `LARP_AUDIO_LOCK=1`), hybrid-GPU laptop auto-selection (`#852`), DualSense R2 stuck-trigger fix (`#875`), 240Hz+ DSC borderless fix (`#804`), native `5120×1440` (`#508`), reversible F10 performance preset (`#824`), Linux/SteamOS/Proton `#755`/`#738`/`#720`/`#498`, and `v1.1.8-amd` live-quads breakthrough (`#353`/`#430`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
-
-### Core Built-in Features
-- **11-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Italiano, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
-- **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
-- **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
-- **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
-
----
-
-### Quick-Reference Controls & Hotkeys
-
-| Key | Action |
-|---|---|
-| `F10` | Open in-game Settings, Language & live Controls editor |
-| `F7` | Toggle First-Person camera view |
-| `Backspace` | Open MFG Unlocker multiplier menu (when `LARP_MFG_UNLOCKER=1`) |
-
-### Common Issues & Quick Fixes
-
-- **Game fails to launch (`MSVCP140.dll` / `VCRUNTIME140.dll` missing):** Install the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-- **Black 3D screen on NVIDIA (`series-s`):** Ensure the `dlss\` folder is present next to `larp.exe` (or set `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`).
-- **Slow cold shader compilation / stutter:** Add a Windows Defender exclusion for your pipeline cache directory (`LARP_PIPELINE_CACHE_DIR`), or use the optional Defender cache exclusion `.bat` included in the release.
-
-
-## Building from Source
-
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
-```
-
-### Running a source build in place
-
-`cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\larp.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:
-
-| Runtime piece | Where `larp.exe` looks | For `target\release\larp.exe` |
+| Part | Files | Start at |
 |---|---|---|
-| Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside `larp.exe`, else the build tree's `target\shader-replace` | Nothing to do: `target\release\larp.exe` finds `target\shader-replace` on its own (#1897). With a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to that folder's `shader-replace`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `larp.exe` | Copy the package's `bin\D3D12\` folder to `target\release\D3D12\`, or take `D3D12Core.dll` and `d3d12SDKLayers.dll` from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (the version `apps/larp/src/agility.rs` asks for). Without it, larp runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside larp.exe)`, and byte-offset buffer views are off. |
-| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside `larp.exe` | Copy the package's `bin\dlss\` to `target\release\dlss\`, or set `LARP_DLSS_PATH` to it. |
-| FSR | `LARP_FSR_PATH`, else `fsr\` beside `larp.exe` | Copy the package's `bin\fsr\` to `target\release\fsr\`, or set `LARP_FSR_PATH` to it. With neither, FSR is unavailable. |
-| SDL3 (pads, optional) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside `larp.exe` | Not in the release package. If you want it (Switch Pro, 8BitDo and generic pads), take `SDL3.dll` from an official SDL 3.4.x or newer Windows x64 release, as in [controls-and-input.md §3](docs/controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads). Put it in `target\release\`, or set `LARP_SDL_PATH` to its folder. A DualSense read through SDL gets no adaptive triggers or light bar effects. Without it, larp's own backend reads XInput pads and DualSense / DualShock 4 pads over HID. By default it reads the PlayStation pads only while no XInput pad is connected. `LARP_DUALSENSE=1` reads both kinds, and `LARP_DUALSENSE=0` reads no PlayStation pad. |
+| Which fallbacks are on | `crates/larp-gpu/src/host.rs` (device creation), `crates/larp-gpu/src/rt.rs` | `set_host_barycentrics`, `set_host_mesh_shaders`, `rt::inline_rt` |
+| Mesh as compute (translator) | `crates/larp-shader/src/emit/lower.rs`, `shader.rs` (`MeshOut`), `mesh_vs.rs` | `mesh_as_compute`, `MeshOut` |
+| Hybrid path | `crates/larp-shader/src/emit/mod.rs` (`hybrid_mesh`), `lower.rs` (`MeshPass`, `hybrid_blocked`), `crates/larp-gpu/src/pipeline.rs` | `Shader::indexed_mesh`, `HostPipeline::mesh_compute` |
+| Batches and windows | `crates/larp-gpu/src/mesh_fallback.rs` (start with its module comment), `draw.rs` | `mesh_batch_slot`, `flush_mesh_batch_for` |
+| Mesh headers | `crates/larp-gpu/src/mesh_headers.rs` | `write` |
+| Barycentrics | `crates/larp-shader/src/emit/bary_gs.rs`, `rect.rs`, `lower.rs` | `bary_gs`, `place_fallback_inputs` |
+| No inline ray tracing | `crates/larp-gpu/src/rt.rs`, `crates/larp-shader/src/emit/intersect.rs`, `apps/larp/build.rs`, `shader_replace.rs` | `inline_rt`, the miss in `intersect.rs` |
+| Card tables | `crates/larp-gpu/src/cardtables.rs`, `host.rs` | `cardtables::on`, `Host::tables_send` |
+| View shifts, constants as rows | `crates/larp-gpu/src/pipeline/host.rs`, `descriptor/host.rs`, `draw.rs`, `crates/larp-shader/src/emit/lower.rs` | `by_table`, `constants_as_rows` |
+| Start script and tested settings | `start-gtx10.cmd`, `scripts/start-gtx10.ps1` | the settings it writes once into `settings.ini` |
+| Offline check | `apps/larp/src/translate.rs` | `vodka translate --pipelines <path>` builds the fallback pipelines on your card |
+| Tests | `crates/larp-shader/src/emit/fallback_tests.rs`, plus tests beside the code | `cargo test --release -p larp-shader -p larp-gpu -p larp` |
 
-`larp.exe` links the Visual C++ runtime dynamically (it imports `MSVCP140.dll` and `VCRUNTIME140.dll`). Copied to a PC without the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), it will not start, so install that there first.
+### Open leads, roughly by promise
 
-With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give larp the `dlss\` folder (or `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`) before reporting a black picture from a source build.
+1. **Window layout.** With 24 windows of 32 MiB, batches ended for want of a free window 56–220 times a frame. More, smaller windows (for example 48 × 16 MiB) were slightly faster in one comparison, but runs larger than a window lose triangles. Time the layouts against each other inside one session. Sessions differ by about 1 FPS, so a comparison across sessions cannot settle it.
+2. **Packed meshes.** The card itself could place every run in one buffer: a small dispatch reads each run's group count and writes the dispatch and draw arguments. That would remove the windows and free about 700 MB. It was half built and is not in this branch. Estimated gain: 1–8 % of the frame.
+3. **Indexed draws for the meshes on the full compute path.** There every corner is its own vertex: 3 vertex-shader runs per triangle against about 0.9 with an index buffer. The hybrid path already draws indexed. Estimate: 0.3–1.2 ms a frame in busy scenes.
+4. **Wide loads where alignment is proven.** On Pascal a raw load of N dwords takes N fetches, while structured loads fetch two dwords at a time. Estimate: 0.6–0.9 ms a frame.
+5. **Memory Windows moves off the card.** DXGI counts memory that Windows has moved to system RAM as still on the card. Compare Windows' *GPU Process Memory* counters with `LARP_MEM_LOG=1` at a slow spot. Smaller heaps and higher residency priority for buffers read every frame are the things to try.
+6. **Slower over long sessions.** In one 93-minute session the same load got 10–25 % slower near the end. Reload the save at a slow spot: if it is fast again, something accumulates.
+7. **Two threads that run out of heap room at once** each make a new 128 MiB heap, and the extra one stays until exit. This was seen once.
 
-A launch from the repository root, in PowerShell:
+### Tried and refuted
 
-```powershell
-$env:LARP_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
-$env:LARP_UPSCALER  = 'dlss'
-& .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
-```
+- Cold shader code as the main cost: at most 2.5 ms a frame.
+- Overlapping the work on a second queue: every pairing tried was slower (3–33 %).
+- Root views against descriptor tables for the mesh path: no difference. The cost was the output layout, which is now fixed by columns.
+- Reordering dispatches within a batch: about 0.3 ms at best.
+- View shifts through a table in vertex programs: no gain, so compute programs only.
+- Small windows beside the large ones: they cut batches but lost FPS.
+- Skipping the far sun-shadow cascades: +0.7 FPS, but sunlight came through walls.
+- Turning fast math off against the black spots: that only hid them. The cause was inexact position arithmetic, now fixed by the `exact` flag.
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
+### How to measure
 
----
+- The log's frame line comes every 5 seconds, with fps, ms per frame, draws per frame and the mesh counts (batches, why they ended, hybrid runs, sampled run sizes). Compare medians in bands of draws per frame: draws explain most of the variation.
+- `LARP_CARD_TIMES=1` times the card's work by kind. It costs 6–9 ms a frame itself, so compare timed runs only with timed runs.
+- For repeatable sessions, start from the same save copy (`LARP_DATA_DIR`), with its own cache (`LARP_CACHE_DIR`), and hold the camera with an input script (`LARP_INPUT_SCRIPT`). Run each setting twice, in reversed order.
 
-## Credits, Contributors & License
+### Pitfalls
 
-### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
-- **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`); the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **XCL** by ivall and contributors (`GPL-2.0-only`) as behavioral reference; the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
-
-### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made LarpCity possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`, repository unavailable (HTTP 404)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
-
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
-
-For GTX 1070 Ti/Pascal changes, hardware details, replay measurements, and current limits, see [the Pascal build status](docs/pascal-build-status.md).
+- Any change under `crates/larp-shader` changes the translator's identity, so every shader is translated again at the next start (about 20 minutes). Batch translator changes. Register any new `larp-shader` module in `larp_shader::sources()`, or stale translations are reused.
+- Keep the `exact` flag for mesh programs run as compute (`lower.rs`) and its test. Without it the depth and colour passes disagree in the last bit, and the EQUAL depth test drops pixels.
+- Keep each reserved window buffer within 4 GiB of address. Past that, the GTX 1080 drew broken geometry.
+- The `cardtables` device tests (`#[ignore]`) assert a card without GPU upload heaps, so they fail on cards that have them. Run device tests with `--test-threads=1`.
+- Judge pictures by many full-size frames, never by one small screenshot.
+- Never build or run tests while the game is running on the same PC.

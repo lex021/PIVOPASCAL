@@ -66,14 +66,25 @@ impl SigElement {
 
 /// `ISG1`/`OSG1`: 32-byte rows, then the names.
 pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
+    signature_sorted(elements, input, true)
+}
+
+/// [`signature`] with the elements in the order given, not sorted by
+/// register: for a part only we read back (a mesh program's outputs,
+/// `super::shader::MeshOut`), whose elements must stay beside the byte
+/// offsets made in that order.
+pub(crate) fn signature_in_order(elements: &[SigElement], input: bool) -> Vec<u8> {
+    signature_sorted(elements, input, false)
+}
+
+fn signature_sorted(elements: &[SigElement], input: bool, sorted: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend((elements.len() as u32).to_le_bytes());
     out.extend(8u32.to_le_bytes());
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last) and then name offset.
-    // A packed register's signature element order can differ from its columns.
+    // the rows sorted by register (unallocated last).
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -91,7 +102,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
+    if sorted {
+        order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    }
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;

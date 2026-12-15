@@ -10,20 +10,15 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, the base plane as it is
-//! and each other one, in the order the title gives them, blended over what
-//! is there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
-//!
-//! The base is the first plane, except under an HDR output mode with two
-//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
-//! the scene second (HDR10 colour space, 10 bits), and the scene is the
-//! base, the interface blended over it (`queue::base_plane`).
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture.
+//! same picture, and the order under an HDR output mode, where `frame_end`
+//! gives the interface first (the layer reports no such mode).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -36,11 +31,8 @@ const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
-    float exposure_mul;
     float paper_white_nits;
     uint flags;
-    float bar_u_scale;
-    float soft;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -52,125 +44,29 @@ Corner corner(uint i : SV_VertexID) {
     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
     return c;
 }
-float3 pq_to_linear(float3 pq) {
-    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
-    float3 num = max(p - 0.8359375, 0.0);
-    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
-    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
-}
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    // bar_u_scale != 0: a 16:9 interface plane over a native output of
-    // another aspect, drawn over the whole width. The plane's 16:9 area is
-    // the middle: on a taller output (16:10) its sides are cropped; on a
-    // wider one (21:9, 32:9), past it only the rows that are opaque black at
-    // both of the plane's edges (a cinematic's bars) go on, so the bars span
-    // the output (issue #1266). A row black at one edge only is left out, so
-    // a dark texel at one edge cannot paint a line across that side.
-    float2 uv = c.uv;
-    if (bar_u_scale != 0.0) {
-        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
-    }
-    float4 col = plane.Sample(stretch, saturate(uv));
-    if (uv.x < 0.0 || uv.x > 1.0) {
-        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
-        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
-        float a = min(l.a, r.a);
-        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
-        if (a < 0.90 || m > 0.03) {
-            discard;
-        }
-        col = float4(0.0, 0.0, 0.0, a);
-    }
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    float4 col = plane.Sample(stretch, c.uv);
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
-    }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            // A soft shoulder preserves highlights as exposure rises instead
-            // of clipping every value above 1 / exposure_mul.
-            float3 lin = pow(max(col.rgb, 0.0), 2.2);
-            float k = exposure_mul > 1.0 ? saturate(soft) * (exposure_mul - 1.0) : 0.0;
-            lin = lin * exposure_mul / (1.0 + k * lin);
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
     }
     return col;
 }
 "#;
-
-/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
-static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
-
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
-pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
-}
-
-/// Current exposure offset in EV.
-pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
-}
-
-/// How much raised exposure rolls highlights off instead of clipping them.
-/// `LARP_EXPOSURE_SOFT` and the live file's `evsoft` key set this from 0 to 1.
-fn exposure_soft_cell() -> &'static AtomicU32 {
-    static SET: OnceLock<AtomicU32> = OnceLock::new();
-    SET.get_or_init(|| {
-        let value = std::env::var("LARP_EXPOSURE_SOFT")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .map_or(1.0, |v| v.clamp(0.0, 1.0));
-        AtomicU32::new(value.to_bits())
-    })
-}
-
-pub(crate) fn exposure_soft() -> f32 {
-    f32::from_bits(exposure_soft_cell().load(Ordering::Relaxed))
-}
-
-pub(crate) fn set_exposure_soft_live(spec: &str) {
-    let Ok(value) = spec.trim().parse::<f32>() else { return };
-    if !value.is_finite() {
-        return;
-    }
-    let value = value.clamp(0.0, 1.0);
-    exposure_soft_cell().store(value.to_bits(), Ordering::Relaxed);
-    tracing::info!(soft = value, "raised exposure's shoulder: updated live");
-}
-
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
-}
-
-/// Status string for the F10 settings menu.
-pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
-    }
-}
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
@@ -230,7 +126,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 5,
+                        Num32BitValues: 2,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -351,118 +247,6 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-fn stretch() -> bool {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
-}
-
-/// Where a picture of size `buf` shows in a window of client size `client`, as
-/// `[left, top, width, height]` shares of it: all of it, or what the bars of
-/// [`aspect_viewport`] leave.
-pub fn picture_area(client: [u32; 2], buf: (u32, u32)) -> [f32; 4] {
-    picture_area_for(client, buf, stretch())
-}
-
-fn picture_area_for(client: [u32; 2], buf: (u32, u32), stretch: bool) -> [f32; 4] {
-    let (bw, bh) = (buf.0 as f32, buf.1 as f32);
-    match (!stretch).then(|| aspect_viewport_for([buf.0, buf.1], client)).flatten() {
-        Some(v) => [v.TopLeftX / bw, v.TopLeftY / bh, v.Width / bw, v.Height / bh],
-        None => [0.0, 0.0, 1.0, 1.0],
-    }
-}
-
-/// Where the title's interface shows in that window with a native `output`:
-/// the picture and, in it, the centred 16:9 when the title lays its interface
-/// out on a 16:9 `stage`.
-pub fn interface_area(client: [u32; 2], output: (u32, u32), stage: (u32, u32)) -> [f32; 4] {
-    interface_area_for(client, output, stage, stretch())
-}
-
-fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), stretch: bool) -> [f32; 4] {
-    let mut area = picture_area_for(client, output, stretch);
-    if output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
-        return area;
-    }
-    // The 16:9 interface's width over the output's: under 1 on ultrawide
-    // (bars beside it), over 1 on 16:10 (bars above and below).
-    let share = output.1 as f32 * 16.0 / 9.0 / output.0 as f32;
-    if share < 1.0 {
-        area[0] += area[2] * (1.0 - share) * 0.5;
-        area[2] *= share;
-    } else if share > 1.0 {
-        area[1] += area[3] * (1.0 - 1.0 / share) * 0.5;
-        area[3] /= share;
-    }
-    area
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if stretch() {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
-}
-
-/// For a 16:9 interface plane (`plane`, its size) blended over a native
-/// output of `size`: the output's width over the width of its 16:9 area,
-/// the factor the pass's shader maps the plane's u with when it draws over
-/// the whole width. Above 1 (21:9, 32:9) the interface stays in the middle
-/// and only its opaque black rows, a cinematic's bars, go on to the sides
-/// (issue #1266); below 1 (16:10) the plane's sides are cropped, as the
-/// widened viewport this replaces did. 0 (the plane over the whole target)
-/// for a 16:9 output, a plane that is not 16:9, or an empty size.
-fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
-    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
-        return 0.0;
-    }
-    if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
-        return 0.0;
-    }
-    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
-}
-
-/// Whether the interface plane is mapped with [`interface_u_scale`]: a
-/// blended (interface) plane, no HUD layout of the user's, and the back
-/// buffer at the native output size larp chose (`LARP_RESOLUTION`).
-fn maps_interface(blend: bool, hud_layout: bool, native: Option<(u32, u32)>, size: [u32; 2]) -> bool {
-    blend && !hud_layout && native == Some((size[0], size[1]))
-}
-
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -497,125 +281,21 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let window_viewport = aspect_viewport(size);
-        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let constants = [crate::hdr::paper_white().to_bits(), flags];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        let mut bar_u_scale = 0.0f32;
-        if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
-            let source = plane.GetDesc();
-            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
-        }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits(), exposure_soft().to_bits()];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
-        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
-    }
-
-    #[test]
-    fn the_interface_area_of_a_native_output() {
-        let centred = (3840, 2160);
-        // 32:9 and 21:9, a 16:9 stage: the middle 2560 of 5120 and of 3440.
-        assert!(near(interface_area_for([5120, 1440], (5120, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
-        assert!(near(
-            interface_area_for([3440, 1440], (3440, 1440), centred, false),
-            [440.0 / 3440.0, 0.0, 2560.0 / 3440.0, 1.0]
-        ));
-        // Screen edges: the stage has the output's aspect.
-        assert!(near(interface_area_for([5120, 1440], (5120, 1440), (7680, 2160), false), [0.0, 0.0, 1.0, 1.0]));
-        assert!(near(interface_area_for([3440, 1440], (3440, 1440), (5160, 2160), false), [0.0, 0.0, 1.0, 1.0]));
-        // 16:10: bars above and below.
-        assert!(near(interface_area_for([1920, 1200], (1920, 1200), centred, false), [0.0, 0.05, 1.0, 0.9]));
-        // 16:9 is the whole window.
-        assert!(near(interface_area_for([2560, 1440], (2560, 1440), centred, false), [0.0, 0.0, 1.0, 1.0]));
-        // A 21:9 picture with bars in a 32:9 window.
-        assert!(near(interface_area_for([5120, 1440], (3440, 1440), centred, false), [0.25, 0.0, 0.5, 1.0]));
-    }
-
-    #[test]
-    fn the_picture_area_leaves_out_the_bars() {
-        let buf = (3840, 2160);
-        assert!(near(picture_area_for([5120, 1440], buf, false), [0.25, 0.0, 0.5, 1.0]));
-        assert!(near(picture_area_for([1920, 1200], buf, false), [0.0, 0.05, 1.0, 0.9]));
-        assert!(near(picture_area_for([5120, 1440], buf, true), [0.0, 0.0, 1.0, 1.0]));
-    }
-
-    #[test]
-    fn interface_u_scale_widens_only_past_16_9() {
-        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
-        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
-        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
-        // 16:9 outputs keep the plane over the whole target.
-        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
-        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
-        // A 16:10 output crops the plane's sides, as the widened viewport did.
-        assert!((interface_u_scale([1920, 1200], [3840, 2160]) - 0.9).abs() < 1e-6);
-        assert!((interface_u_scale([2560, 1600], [3840, 2160]) - 0.9).abs() < 1e-6);
-        // A plane that is not 16:9, or an empty size, is left alone.
-        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
-        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
-        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
-    }
-
-    #[test]
-    fn maps_interface_only_for_the_blended_plane_at_the_native_output() {
-        let native = Some((5120, 1440));
-        assert!(maps_interface(true, false, native, [5120, 1440]));
-        // the scene plane, a HUD layout of the user's, no native output, or
-        // a back buffer of another size (a resize in flight) is left alone
-        assert!(!maps_interface(false, false, native, [5120, 1440]));
-        assert!(!maps_interface(true, true, native, [5120, 1440]));
-        assert!(!maps_interface(true, false, None, [5120, 1440]));
-        assert!(!maps_interface(true, false, native, [3440, 1440]));
-    }
-
-    #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-    }
-
-    #[test]
-    fn aspect_viewport_fills_a_native_32_10_window() {
-        assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
-    }
 }

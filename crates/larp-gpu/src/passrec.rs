@@ -1225,7 +1225,7 @@ fn trigger(frame: u64, why: String, named: u64) {
 fn base() -> PathBuf {
     crate::capture::folder()
         .cloned()
-        .or_else(|| larp_core::config::env_path("LARP_DATA_DIR"))
+        .or_else(|| std::env::var_os("LARP_DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -1524,6 +1524,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             at.push(offset);
             offset += r.1;
         }
+        s.list.note_gpu_work();
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();

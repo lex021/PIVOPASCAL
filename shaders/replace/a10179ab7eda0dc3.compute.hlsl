@@ -121,9 +121,7 @@
 // - The LDS words where thread (0, 0) is not a lane of a copy: by_hash's values (above), not what the unpatched
 //   console code reads.
 
-#include "view_heap_layout.hlsli"
-
-#define P precise
+#define P
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -137,6 +135,9 @@ SamplerState samp_d : register(s3, space0);              // 0x1b6, 0x00c00000, 0
 SamplerComparisonState samp_f : register(s4, space0);    // 0x3092, 0x00c00000, 0x18500000, 0
 SamplerState samp_c : register(s5, space0);              // 0x92, 0x00c00000, 0x18500000, 0
 
+static const uint NULL_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint TITLE_LIMIT = 606782u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
@@ -181,7 +182,7 @@ uint raw_u(Raw r, uint off)
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 
-uint heap_index(uint w) { return title_view_slot((w << 5u) >> 5u, view_shifts); }   // s_load_dwordx8 s[6:7] + (w << 5)
+uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
@@ -200,13 +201,26 @@ uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u)
 float sin_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = sin(f * 6.283185482025146484375f); return abs(f) == 0.5f ? 0.0f : r; }
 float cos_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = cos(f * 6.283185482025146484375f); return abs(f) == 0.25f ? 0.0f : r; }
 
-// v_cvt_f16_f32 (round to nearest even), the bits. The bits are a min/max key below, so a NaN keeps its sign and
-// the top of its payload as the console's does: float16_t() alone gives one NaN, 0x7fff, for every NaN.
+// v_cvt_f16_f32 (round to nearest even), the bits.
 uint f16_bits(float f)
 {
     uint x = asuint(f);
-    if ((x & 0x7fffffffu) > 0x7f800000u) return ((x >> 16u) & 0x8000u) | 0x7e00u | ((x >> 13u) & 0x3ffu);
-    return uint(asuint16(float16_t(f)));
+    uint s = (x >> 16u) & 0x8000u;
+    uint a = x & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
+    if (a >= 0x477ff000u) return s | 0x7c00u;
+    if (a < 0x38800000u) {
+        uint e = a >> 23u;
+        uint sh = min(126u - e, 31u);
+        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
+        uint r = m >> sh;
+        uint rem = m & ((1u << sh) - 1u);
+        uint half_ = 1u << (sh - 1u);
+        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
+        return s | r;
+    }
+    uint b = a - 0x38000000u;
+    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
 }
 
 // The console's unsigned division sequence (0x2c08-0x2ca8: v_rcp_iflag_f32 of the divisor, two corrections).

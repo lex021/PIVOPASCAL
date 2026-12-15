@@ -241,55 +241,7 @@ pub(crate) fn took(which: usize) {
 /// (`LARP_STALL_S`, 20 by default; 0: never).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
-}
-
-/// The stacks' reason at the `said`-th report of one stall: the first report
-/// and the second, so a stall that ends before three times `LARP_STALL_S` -
-/// a tester's 20.7 s gap on a 20 s threshold, whose submitting thread sat
-/// between submissions while a DirectStorage thread held the guards' lock -
-/// still dumps every thread's stack, which names the waiter behind the lock
-/// and not only the victim. [`stacks`] keeps it once per run either way.
-fn stack_reason(said: u32) -> Option<&'static str> {
-    match said {
-        1 => Some("no frame for a while"),
-        2 => Some("still no frame"),
-        _ => None,
-    }
-}
-
-/// `LARP_STALL_S`'s value in seconds, 20 when unset or not a number.
-/// Trimmed like the other env numbers: `set LARP_STALL_S=0 && ...` in
-/// cmd keeps the space, and a padded `0` must still turn the watcher off.
-fn parse_stall_s(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse_stall_s, stack_reason};
-
-    #[test]
-    fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
-        assert_eq!(parse_stall_s(None), 20);
-        assert_eq!(parse_stall_s(Some("30")), 30);
-        assert_eq!(parse_stall_s(Some(" 30 ")), 30);
-        assert_eq!(parse_stall_s(Some("0 ")), 0); // padded 0 still disables: start() checks == 0
-        assert_eq!(parse_stall_s(Some("soon")), 20);
-        assert_eq!(parse_stall_s(Some("-1")), 20);
-    }
-
-    /// The first report dumps the stacks as well as the second, so a stall
-    /// that ends between `LARP_STALL_S` and three times it still names what
-    /// the threads were waiting on; after the second there is nothing new to
-    /// dump (`stacks` is once per run).
-    #[test]
-    fn both_stall_reports_dump_the_stacks_and_later_ones_do_not() {
-        assert_eq!(stack_reason(1), Some("no frame for a while"));
-        assert_eq!(stack_reason(2), Some("still no frame"));
-        assert_eq!(stack_reason(3), None);
-        assert_eq!(stack_reason(0), None);
-    }
+    *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -303,22 +255,13 @@ pub(crate) fn start() {
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
-            let mut last_maintenance = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
-            let mut said = 0u32;
+            let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
-                if last_maintenance.elapsed() >= std::time::Duration::from_secs(2) {
-                    last_maintenance = std::time::Instant::now();
-                    if crate::host::system_commit().is_some_and(|(used, limit)| {
-                        limit.saturating_sub(used) <= (limit / 10).min(2 << 30)
-                    }) {
-                        crate::pipeline::trim_inactive_caches(256);
-                    }
-                }
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
@@ -328,8 +271,11 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if let Some(reason) = stack_reason(said) {
-                        stacks(reason);
+                    if said == 1 {
+                        // Dump stacks at the first stall report (20 s default) so we
+                        // capture deadlocks before the title's 30 s watchdog kills the
+                        // process (#122).
+                        stacks("no frame begun");
                     }
                 }
             }
@@ -347,9 +293,8 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the first
-/// report of a stall, `LARP_STALL_S` without a frame, and again at the
-/// second, three times it (the guard above makes the second a no-op): a
+/// stall (at a lock of ours, the title's, or in the system). At the second
+/// report of a stall, three times `LARP_STALL_S` without a frame: a
 /// title that has stopped for good says nothing else, and no debugger
 /// attaches from outside under Proton. `LARP_STACKS` (diagnostics
 /// builds) prints them at set times instead.
@@ -437,7 +382,7 @@ pub(crate) fn say(why: &str) {
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = larp_core::config::env_path("LARP_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
         use std::io::Write;
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))

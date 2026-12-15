@@ -97,33 +97,34 @@
 //!   It binds nothing.
 
 mod alike;
+mod bary_gs;
 mod bitcode;
-/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
+/// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
-mod buffer_tests;
+mod widen_tests;
+/// The fallbacks for hosts without mesh shaders or barycentrics.
+#[cfg(test)]
+mod fallback_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
-#[cfg(any(feature = "host", all(test, windows)))]
+mod f16native;
+#[cfg(feature = "host")]
 pub mod host;
+mod interphigh;
 mod lower;
 mod made;
-mod mesh_compute;
-
-/// Root UAV used solely for the translated mesh stage’s geometry output.
-pub const SLOT_MESH_OUTPUT: u8 = 247;
-/// Root UAV for the index buffer written directly by the mesh compute stage.
-pub const SLOT_MESH_INDICES: u8 = 246;
-pub(crate) const MESH_VERTEX_TAG: u32 = 1 << 28;
-pub(crate) const MESH_CULLED_VERTEX: u32 = 1 << 29;
+pub mod mesh_vs;
+mod meshexact;
 mod own_bits;
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
 mod shader;
 mod threading;
-pub mod triangle;
 pub mod validator;
 mod wave;
 
@@ -133,16 +134,60 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_max_wave, set_host_nvidia,
-    set_ps_keep_waterfall_default,
+    host_barycentrics, host_float_bits, host_inline_rt, host_max_wave, host_nvidia, host_uses_wave32, mesh_as_compute,
+    set_host_barycentrics, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
 };
-pub use rect::rect_list_gs;
+pub use bary_gs::{bary_gs, needs_bary_gs};
+pub use mesh_vs::mesh_vs;
+pub use rect::{rect_bary_gs, rect_list_gs};
+pub use shader::{MESH_OUT_BYTES, MESH_OUT_HEADER, MeshOut, SLOT_MESH_IN, SLOT_MESH_OUT};
+
+/// A host without barycentrics (`D3D12-BARYCENTRICS-FALLBACK`): the pixel
+/// input that stands for `SV_Barycentrics` (three floats, one element per
+/// interpolation mode, semantic index 0 or 1), written by [`bary_gs`] or
+/// [`mesh_vs`].
+pub const BARY_INPUT: &str = "LARP_BARY";
+
+/// A host without barycentrics: a one-channel constant pixel input holding one
+/// channel of another vertex's value (what `attributeAtVertex` read); its
+/// semantic index says which ([`vertex_index`]).
+pub const VERTEX_INPUT: &str = "LARP_VTX";
+
+/// The semantic index of the [`VERTEX_INPUT`] that holds vertex `k` (1 or 2) of
+/// the value in register `row`, column `col`.
+pub fn vertex_index(k: u8, row: u32, col: u8) -> u32 {
+    u32::from(k) << 16 | row << 2 | u32::from(col)
+}
+
+/// [`vertex_index`] read back: (vertex, register, column).
+pub fn vertex_source(index: u32) -> (u8, u32, u8) {
+    ((index >> 16) as u8, (index >> 2) & 0x3fff, (index & 3) as u8)
+}
+
+/// The lowest of the 32 registers not in `busy`, taken (added to it); `None`
+/// when all are. The barycentrics stand-ins take the pixel inputs the title's
+/// leave free, and a system value our stages move out of their way goes
+/// there.
+fn lowest_free_row(busy: &mut Vec<u32>) -> Option<u32> {
+    let row = (0..32).find(|r| !busy.contains(r))?;
+    busy.push(row);
+    Some(row)
+}
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, VIEW_REMAP_BASE, VIEW_REMAP_COUNT, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_rows_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
+pub use f16native::{
+    F16Native, f16_native, f16_native_live, f16_native_setting,
+    program_lines as f16_native_programs, summary as f16_native_summary,
+};
+pub use interphigh::{
+    InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary,
+};
+pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell, mesh_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -182,27 +227,23 @@ pub fn loop_limit() -> u32 {
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("LARP_LOOP_REPORT").as_deref())
+        cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
 }
 
-/// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
-/// value other than `0` (the documented literal) once its surrounding
-/// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
-/// stores `"0 "` and must still disable. A value that is not text is not
-/// the literal `0` either, so it enables, as any other set value does;
-/// unset does not.
-fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
-}
+/// Use the host's float multiply for the legacy multiply family.
+const FAST_MUL_LEGACY: u32 = 256;
 
-/// The clean-up passes that run over a translated program before it is
-/// written (`bitcode::opt`): a set of that module's pass bits. Every pass
-/// is exact, so the switch is for telling a translator fault from a
-/// clean-up fault, and for measuring what the clean-up is worth.
+/// Enable LLVM/DXIL fast-math flags (`fast`) on f32 arithmetic and lower
+/// f32/f16 max/min, med3, fract, f32-to-f16, and mad/mac to direct hardware
+/// DXIL intrinsics instead of multi-instruction NaN/signed-zero/software
+/// emulations.
+pub(crate) const FAST_FP: u32 = 512;
+
+/// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
-/// - `0`: none (the module as the lowering made it).
+/// - unset: every pass.
+/// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
@@ -210,12 +251,18 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
-///   128 a heap handle of a uniform index, and what its index is made
-///   from, made once in a block above the loops and branches that use it
-///   (opt-in; `255` enables it with every established pass).
-///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `767`
-///   enables all passes).
+///   128 unsigned address bounds and integer cast chains.
+///   256 host float multiplication for legacy instructions, including its
+///   usual signed-zero and NaN/Inf behavior.
+///   512 fast-math flags on f32 binary ops (`fast`), hardware `legacyF32ToF16`,
+///   direct `FMax`/`FMin`/`Frac`/`FMad`/`Saturate`, and f32 algebraic folding.
+///   1024 native float classification and folds for lane counts, uniform
+///   broadcasts, quad differences, float joins, and (with 512) f16 round trips.
+///   2048 eliminate per-lane register selects where all uses share a guard,
+///   and reuse dominating values exposed by late rewrites.
+///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
+///   interval scan loop rewriting.
+///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -224,8 +271,8 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
-/// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+/// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
@@ -233,7 +280,30 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    parsed.map_or(all, |n| n & all)
+}
+
+#[cfg(test)]
+#[test]
+fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
+    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
+    assert_eq!(parse_shader_opt(Some("255")) & FAST_MUL_LEGACY, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn fast_fp_is_on_by_default_and_can_be_disabled() {
+    assert_ne!(parse_shader_opt(None) & FAST_FP, 0);
+    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
+    assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
+    assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -321,6 +391,10 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// A mesh program lowered as compute ([`set_host_mesh_shaders`]): the
+    /// shader is `cs_6_6` and writes what its outputs would to the root UAV
+    /// [`SLOT_MESH_OUT`] in this layout; [`mesh_vs`] reads it back.
+    pub mesh_out: Option<MeshOut>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -354,141 +428,41 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Layout of one mesh group in the raw output UAV (`u247, space1`).
-/// Packed triangle indices come first, then vertex records, then primitive
-/// records. Signature elements occupy their declared number of dwords.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MeshOutput {
-    pub threads: u32,
-    pub vertices: u32,
-    pub primitives: u32,
-    pub vertex_dwords: u32,
-    pub primitive_dwords: u32,
-    indexed: bool,
-}
-
-impl MeshOutput {
-    pub fn group_dwords(self) -> u32 {
-        self.primitives
-            + self.vertices * self.vertex_dwords
-            + self.primitives * self.primitive_dwords
-    }
-}
-
-/// Translates a mesh program to SM 6.6 compute and describes the geometry
-/// it writes. The caller binds the output UAV and reserves one record per X group.
-pub fn translate_mesh_compute(container: &[u8], indexed: bool) -> Result<(HostShader, MeshOutput), ShaderError> {
-    let c = Container::parse(container)?;
-    translate_mesh_compute_with(&c, indexed, None)
-}
-
-/// A Pascal compute stage that writes only an index buffer and a vertex
-/// stage that evaluates the original mesh program's per-vertex expressions.
-pub fn translate_split_mesh(container: &[u8]) -> Result<(HostShader, HostShader, MeshOutput), ShaderError> {
-    let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
-    let outputs = mesh_vertex_outputs(&c)?;
-    let mut p = crate::spill::build(&native)?;
-    mesh_compute::simplify_relative_reads(&mut p);
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, &native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let vertex_sites = mesh_compute::vertex_sites(&p, &io, &st, &res)?;
-    let (vertex, _, _) = emit_program_mode(&c, &native, &p, &st, &io, &res,
-        Some((true, Some(outputs.clone()), lower::MeshSplit::Vertex(&vertex_sites))))?;
-    let (indices, _, output) = emit_program_mode(&c, &native, &p, &st, &io, &res,
-        Some((true, Some(outputs), lower::MeshSplit::Indices)))?;
-    Ok((indices, vertex, output.expect("split indices describe their group")))
-}
-
-fn translate_mesh_compute_with(
-    c: &Container,
-    indexed: bool,
-    outputs: Option<Vec<container::SigElement>>,
-) -> Result<(HostShader, MeshOutput), ShaderError> {
-    let native = translated_program(c)?;
-    let mut p = crate::spill::build(&native)?;
-    mesh_compute::simplify_relative_reads(&mut p);
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, &native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let (shader, _, output) = emit_program_mode(c, &native, &p, &st, &io, &res, Some((indexed, outputs, lower::MeshSplit::None)))?;
-    Ok((shader, output.expect("requested mesh output")))
-}
-
-/// Generates a position-free vertex shader pulling the compute output from
-/// `t0, space1`. Draw `groups * output.primitives * 3` vertices as a triangle list.
-pub fn mesh_compute_vertex(
-    container: &[u8],
-    output: MeshOutput,
-) -> Result<HostShader, ShaderError> {
-    let container = Container::parse(container)?;
-    mesh_compute::vertex(mesh_vertex_outputs(&container)?, output)
-}
-
-fn mesh_vertex_outputs(container: &Container) -> Result<Vec<container::SigElement>, ShaderError> {
-    let outputs = container.part(FourCC::OSG1).ok_or(ShaderError::Malformed(
-        "mesh shader has no output signature",
-    ))?;
-    if let Some(primitives) = container.part(FourCC::PSG1)
-        && signature(primitives.data)?
-            .iter()
-            .any(|e| !matches!(e.kind, 10 | 30))
+/// The hybrid mesh path for lane-independent mesh programs on a host without mesh shaders: an index
+/// pass and a vertex pass (on unless `LARP_MESH_VS_MODE=0`, `larp_gpu`'s `pipeline.rs`). These
+/// variants must not replace the regular translation in the shader cache: a pipeline that refuses
+/// them falls back to it.
+pub fn hybrid_mesh(container: &[u8]) -> Result<(HostShader, HostShader), ShaderError> {
+    use lower::MeshPass;
+    let mut vs = lower::with_mesh_pass(MeshPass::Vertex, || translate(container))?;
+    let mut cs = lower::with_mesh_pass(MeshPass::Indices, || translate(container))?;
+    if vs.stage != HwStage::Ms || vs.mesh_out.is_some() || !vs.root_uavs.is_empty()
+        || !cs.mesh_out.as_ref().is_some_and(|m| m.vertex_stride == 0 && m.primitive_stride == 12)
     {
-        return Err(ShaderError::Unsupported {
-            offset: 0,
-            what: "per-primitive attributes in a compute mesh draw",
-        });
+        return Err(ShaderError::Unsupported { offset: 0, what: "incompatible indexed mesh passes" });
     }
-    signature(outputs.data)
+    vs.stage = HwStage::Vs;
+    // Retain the console mesh stage for the binding plan, as on the full compute path.
+    cs.stage = HwStage::Ms;
+    Ok((cs, vs))
 }
 
-/// Builds an indexed fallback for one real mesh/pixel pair. Only entire
-/// generic output rows unreferenced by the pixel signature are removed.
-pub fn translate_linked_mesh(
-    mesh: &[u8],
-    pixel: &HostShader,
-) -> Result<(HostShader, HostShader, MeshOutput), ShaderError> {
-    let mesh = Container::parse(mesh)?;
-    let mut outputs = mesh_vertex_outputs(&mesh)?;
-    if pixel.stage != HwStage::Ps {
-        return Err(ShaderError::Malformed("mesh link requires a pixel shader"));
-    }
-    let pixel = Container::parse(&pixel.dxil)?;
-    let inputs = pixel.part(FourCC::ISG1).ok_or(ShaderError::Malformed(
-        "pixel shader has no input signature",
-    ))?;
-    let inputs = signature(inputs.data)?;
-    let mut live_rows = std::collections::BTreeSet::new();
-    for output in &outputs {
-        if output.kind != 0 || inputs.iter().any(|input| {
-            input.row == output.row
-                || (input.kind == 0 && input.index == output.index
-                    && input.name.eq_ignore_ascii_case(&output.name))
-        }) {
-            live_rows.extend(output.row);
-        }
-    }
-    outputs.retain(|e| e.kind != 0 || e.row.is_none_or(|row| live_rows.contains(&row)));
-    let (compute, output) = translate_mesh_compute_with(&mesh, true, Some(outputs.clone()))?;
-    let vertex = mesh_compute::vertex(outputs, output)?;
-    Ok((compute, vertex, output))
-}
-
-/// Translates the vertex, pixel, compute or mesh program of a console shader.
+/// Translates the vertex, pixel, compute or mesh program of a console
+/// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    translate_with_ray_queries(container, true)
-}
-
-/// Translates a shader, preserving its console traversal on hosts without inline DXR.
-pub fn translate_with_ray_queries(container: &[u8], ray_queries: bool) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
+    // reads it: every form and retry below starts from this program (as Darner's
+    // `translate_plain`).
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if ray_queries && let Some(q) = sites::substituted(&c, &native, &p) {
+    // form does not translate, or on a host without inline ray queries ([`host_inline_rt`]).
+    if host_inline_rt()
+        && let Some(q) = sites::substituted(&c, &native, &p)
+    {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -546,6 +520,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_out: None,
     })
 }
 
@@ -672,16 +647,30 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+    // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
+    if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
+        interphigh::scan(by_hash::hash(c), native.stage, p);
+    }
+    // `LARP_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
+    f16native::begin();
+    let gone = by_hash::stripped_gone(c);
+    let loops_open = by_hash::loops_open(c);
+    let r = ir::with_gone(gone, || {
+        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
             r => r,
-        }
-    })
+        })
+    });
+    if f16native::f16_native() != f16native::F16Native::Off
+        && let Ok(shader) = &r
+    {
+        f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -716,20 +705,7 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
-    if native.stage == HwStage::Cs
-        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::IEEE_WAVE)
-    {
-        // A host lane cannot have its own MODE bit. Start from the original program and
-        // widen all its lane branches, including those choosing an SGPR written to MODE.
-        let wide: Vec<_> = lower::ieee_lane_branches(st).collect();
-        if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
-            let (shader, wave) = widen_with(c, native, p, false, wide, Some((st, io, res)))?;
-            if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
-                return Ok(shader);
-            }
-        }
-        return original.map(|(shader, _)| shader);
-    }
+    let original_needs = lower::take_needs();
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -778,7 +754,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+            let again = widen(c, native, p, false);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -789,7 +765,7 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+            let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -803,9 +779,6 @@ fn emit_forms(
                 }
             }
         }
-        // The form with every skip left out that the code after it cannot see
-        // ([`ir::without_skips`]): made where it is first tried (below), taken again last.
-        let mut deep = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -814,8 +787,8 @@ fn emit_forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
-                if let Some((p, st, io, res)) = &*deep {
+                let deep = form(ir::without_skips(p, true));
+                if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
@@ -827,7 +800,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
+                    let again = lower::with_console_branches(|| widen(c, native, p, true));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -885,7 +858,7 @@ fn emit_forms(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
-        let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
+        let deep = form(ir::without_skips(p, true));
         let bases = [
             deep.as_ref().map(|f| &f.0),
             forms[1].as_ref().map(|f| &f.0),
@@ -893,20 +866,11 @@ fn emit_forms(
             Some(p),
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
-            let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+            let again = widen(c, native, base, false);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
-        // never runs. Once more without the cautious half of the stall guard of
-        // `ir::without_skips` (a skip kept in front of any region that reads lanes and has a
-        // loop; one in front of a loop that provably never ends for an empty wave stays): with
-        // it CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two variants
-        // (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the thread-0 prefix sum
-        // over the group's waves (0xfb8 in eae3...), whose two loops are bounded by scalar
-        // counters and end on any wave, and an RTX 4070 refused all three.
         if matches!(&original, Ok((_, Some(64)))) {
             if ir::stall_guard_off() {
                 ir::note_still_wide();
@@ -921,21 +885,31 @@ fn emit_forms(
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
-    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
-    // blocks).
+    // once the wave takes that skip together ([`widen_seeded`]; the lowering has named the
+    // skipped blocks).
+    let mut deferred_split_joins = false;
     let original = match original {
-        Err(ShaderError::Unsupported { what, .. })
+        Err(ShaderError::Unsupported { offset, what })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let initial_needs = lower::take_needs();
-            let initial_wide = if initial_needs.is_empty() {
-                Vec::new()
-            } else {
-                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
-            };
-            let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+            let again = widen_seeded(
+                c,
+                native,
+                p,
+                st,
+                io,
+                res,
+                Err(ShaderError::Unsupported { offset, what }),
+                &original_needs,
+            );
             match again {
                 Ok(_) => again,
+                Err(ShaderError::Unsupported { what: w, .. })
+                    if w != lower::LANE_MASK && !threading::constant_edges(p, st).is_empty() =>
+                {
+                    deferred_split_joins = true;
+                    again
+                }
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
                 Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
@@ -953,40 +927,65 @@ fn emit_forms(
     if edges.is_empty() {
         return original;
     }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    match emit_program(c, native, &p, &st, &io, &res) {
-        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
-        // no translation)
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
-            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
-        }
-        r => r,
+    let threaded = (|| -> Result<HostShader, ShaderError> {
+        let tp = ir::thread_edges(p, &edges)?;
+        let tst = structure::structure(&tp)?;
+        let tio = io::raise(&tp, native)?;
+        let tres = resource::track(&tp, &native.layout, native.stage, Some(&tst))?;
+        lower::take_needs();
+        let attempt = emit_program(c, native, &tp, &tst, &tio, &tres);
+        let tneeds = lower::take_needs();
+        let out = match attempt {
+            // (a descriptor joined after a per-lane skip, as above: widened where possible in a
+            // compute program, else each lane's own rather than no translation)
+            Err(ShaderError::Unsupported { offset, what }) if what == lower::LANE_MASK => {
+                if native.stage == HwStage::Cs {
+                    widen_seeded(
+                        c,
+                        native,
+                        &tp,
+                        &tst,
+                        &tio,
+                        &tres,
+                        Err(ShaderError::Unsupported { offset, what }),
+                        &tneeds,
+                    )
+                    .or_else(|_| {
+                        lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
+                    })
+                } else {
+                    lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
+                }
+            }
+            r => r,
+        };
+        out.map(|(shader, _)| shader)
+    })();
+    if threaded.is_err() && deferred_split_joins {
+        return lower::with_split_joins(|| emit_program(c, native, p, st, io, res))
+            .map(|(shader, _)| shader);
     }
-    .map(|(shader, _)| shader)
+    threaded
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many widened `emit_program` iterations the last [`widen`] on this thread ran, for tests.
+    pub(super) static WIDEN_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-/// The refusal text of [`BARRIER_IN_WIDE`].
-const BARRIER_IN_WIDE_WHAT: &str =
-    "a group barrier in a wave-wide branch in a thread group of several console waves";
 
 /// What [`widen`] stops with for a group barrier in a widened branch's region in a thread group
 /// of several console waves.
 const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
     offset: 0,
-    what: BARRIER_IN_WIDE_WHAT,
+    what: "a group barrier in a wave-wide branch in a thread group of several console waves",
 };
 
-/// Whether a group barrier (`s_barrier`) is in a widened branch's region or its loop header
-/// reached again from that region. With an indirect exit, any group barrier is considered guarded.
+/// Whether a group barrier (`s_barrier`) of `p` stands in the region of one of the branches
+/// `wide` names (closing those IR blocks); where the regions are not known (an indirect exit),
+/// whether `p` has a group barrier at all.
 fn barrier_in_wide(
     p: &ir::Program,
     st: &structure::Structured,
@@ -999,55 +998,11 @@ fn barrier_in_wide(
     let Some(regions) = lower::branch_regions(st, true) else {
         return true;
     };
-    let can_reach = |starts: &[usize], target: usize| -> bool {
-        let mut seen = vec![false; st.exits.len()];
-        let mut stack = Vec::new();
-        for &from in starts {
-            match st.exits.get(from) {
-                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
-                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
-                    stack.push(taken);
-                    stack.push(not_taken);
-                }
-                Some(&structure::LaneExit::Indirect) => return true,
-                _ => {}
-            }
-        }
-        while let Some(u) = stack.pop() {
-            if u == target {
-                return true;
-            }
-            if u >= seen.len() {
-                return true;
-            }
-            if seen[u] {
-                continue;
-            }
-            seen[u] = true;
-            match st.exits[u] {
-                structure::LaneExit::Jump(t) => stack.push(t),
-                structure::LaneExit::Branch { taken, not_taken, .. } => {
-                    stack.push(taken);
-                    stack.push(not_taken);
-                }
-                structure::LaneExit::Indirect => return true,
-                _ => {}
-            }
-        }
-        false
-    };
-    regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
+    regions.iter().filter(|(b, _)| wide.contains(b)).any(|(_, region)| {
         region
             .iter()
             .enumerate()
             .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
-            || (p.blocks.get(d).is_some_and(barrier)
-                && (region.get(d).copied().unwrap_or(true) || {
-                    let starts: Vec<usize> = (0..st.exits.len())
-                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
-                        .collect();
-                    can_reach(&starts, d)
-                }))
     })
 }
 
@@ -1059,12 +1014,12 @@ fn barrier_in_wide(
 /// wave: with several, the waves of a group would decide differently and a barrier inside
 /// such a branch would wait for threads that never come.
 ///
-/// A program whose console waves are the host's (the first arm of [`widen_with`]) is taken
-/// wave-wide in a group of several waves too: each wave then takes a widened branch on its
-/// own, as the console's waves do, and nothing has the waves meet. That holds only while no
-/// group barrier (`s_barrier`) stands in a widened branch's region or a loop header it can
-/// reach again. A wave that skips the region or exits the loop could leave the others waiting.
-/// Widening then stops with [`BARRIER_IN_WIDE`] and `emit_forms` tries the program's other forms.
+/// A program whose console waves are the host's (the first arm below) is taken wave-wide in
+/// a group of several waves too: each wave then takes a widened branch on its own, as the
+/// console's waves do, and nothing has the waves meet. That holds only while no group
+/// barrier (`s_barrier`) of the program stands in a widened branch's region: a wave that does
+/// not enter would leave the others waiting there. Such a program is not widened
+/// ([`BARRIER_IN_WIDE`]); `emit_forms` then goes on with the program's other forms.
 ///
 /// `per_lane_resources`: the resources are tracked on the per-lane form of the program
 /// instead of the widened one. A waterfall loop is proven on what a lane knows where it
@@ -1074,94 +1029,131 @@ fn barrier_in_wide(
 /// console code either way: a lane in EXEC is served on the pass that reads its own value,
 /// and a lane outside EXEC (which the per-lane form does not bring there) has every
 /// instruction of the loop masked off and leaves after one pass.
+fn widen_can_run(native: &NativeProgram) -> Result<(), ShaderError> {
+    const NOT: ShaderError = ShaderError::Unsupported {
+        offset: 0,
+        what: "wave-wide branches in a thread group of several console waves",
+    };
+    match native.io {
+        // (a program whose waves are the host's meets no one: no barrier, any group)
+        crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => Ok(()),
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => Ok(()),
+        _ => Err(NOT),
+    }
+}
+
+/// [`widen`] seeded from an already-run per-lane attempt `(st, io, res)` that left `initial_needs`:
+/// skips re-running the un-widened `wide = {}` iteration and reuses `io`.
+#[allow(clippy::too_many_arguments)]
+fn widen_seeded(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    initial: Result<(HostShader, Option<u32>), ShaderError>,
+    initial_needs: &[usize],
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_can_run(native)?;
+    if initial_needs.is_empty() {
+        #[cfg(test)]
+        {
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+        }
+        return initial;
+    }
+    let wide: std::collections::HashSet<usize> =
+        lower::branches_around_of(p, st, res, initial_needs)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    if wide.is_empty() {
+        #[cfg(test)]
+        {
+            WIDENED.set(0);
+            WIDEN_PASSES.set(0);
+        }
+        return initial;
+    }
+    widen_loop(c, native, p, io, None, wide)
+}
+
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
-    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    widen_with(c, native, p, per_lane_resources, Vec::new(), first)
-}
-
-/// [`widen`], with the branches of `initial_wide` wide from the first round on (stopping with
-/// [`BARRIER_IN_WIDE`] on the first round too when one holds a group barrier in a group of
-/// several console waves). `first`: the caller's structure, IO and resources of `p`
-/// (`structure(p)`, no branch wide), taken for the first round when it has none wide rather
-/// than made again.
-fn widen_with(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    per_lane_resources: bool,
-    initial_wide: Vec<usize>,
-    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
-    const NOT: ShaderError = ShaderError::Unsupported {
-        offset: 0,
-        what: "wave-wide branches in a thread group of several console waves",
-    };
-    #[cfg(test)]
-    WIDENED.set(0);
-    match native.io {
-        // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && host_uses_wave32()) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        _ => return Err(NOT),
-    }
-    // (a thread group of several console waves: see `widen`)
-    let several_waves = match native.io {
-        crate::native::StageIo::Cs(cs) => {
-            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
-        }
-        _ => false,
-    };
-    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
+    widen_can_run(native)?;
+    let io = io::raise(p, native)?;
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
     } else {
         None
     };
-    // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
-    let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    widen_loop(
+        c,
+        native,
+        p,
+        &io,
+        per_lane.as_ref(),
+        std::collections::HashSet::new(),
+    )
+}
+
+fn widen_loop(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    per_lane: Option<&resource::Resources>,
+    mut wide: std::collections::HashSet<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // (a thread group of several console waves: see above)
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+        }
+        _ => false,
+    };
+    #[cfg(test)]
+    let mut passes = 0usize;
     loop {
-        let (made_st, made_io, tracked);
-        let (st, io, res) = match first.take() {
-            Some(f) => f,
-            None => {
-                made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
-                let res = match &per_lane {
-                    Some(res) => res,
-                    None => {
-                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
-                        &tracked
-                    }
-                };
-                (&made_st, &made_io, res)
-            }
-        };
-        if several_waves && barrier_in_wide(p, st, &wide) {
-            #[cfg(test)]
-            WIDENED.set(0);
+        #[cfg(test)]
+        {
+            passes += 1;
+        }
+        let st = structure::structure_wide(p, &wide)?;
+        if several_waves && barrier_in_wide(p, &st, &wide) {
             return Err(BARRIER_IN_WIDE);
         }
+        let tracked;
+        let res = match per_lane {
+            Some(res) => res,
+            None => {
+                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
+                &tracked
+            }
+        };
         lower::take_needs();
-        let r = emit_program(c, native, p, st, io, res);
+        let r = emit_program(c, native, p, &st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
-        let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
-                if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
-            || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+        let stuck = !needs.is_empty()
+            && (matches!(&r, Err(ShaderError::Unsupported { what, .. })
+                if lower::needs_every_lane(what) || *what == lower::LANE_MASK)
+                || matches!(&r, Ok((_, Some(64)))));
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
             // others run too (a thread that skipped the writer would hold another value):
             // refused otherwise.
             if lower::made_on() && r.is_ok() {
-                let escapes = lower::scalar_escapes(p, st);
+                let escapes = lower::scalar_escapes(p, &st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -1170,17 +1162,23 @@ fn widen_with(
                 }
             }
             #[cfg(test)]
-            WIDENED.set(wide.len());
+            {
+                WIDENED.set(wide.len());
+                WIDEN_PASSES.set(passes);
+            }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
             #[cfg(test)]
-            WIDENED.set(wide.len());
+            {
+                WIDENED.set(wide.len());
+                WIDEN_PASSES.set(passes);
+            }
             return r;
         }
         wide.extend(more);
@@ -1238,18 +1236,6 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    emit_program_mode(c, native, p, st, io, res, None).map(|(shader, wave, _)| (shader, wave))
-}
-
-fn emit_program_mode(
-    c: &Container,
-    native: &NativeProgram,
-    p: &ir::Program,
-    st: &structure::Structured,
-    io: &io::Io,
-    res: &resource::Resources,
-    mesh_compute: Option<(bool, Option<Vec<container::SigElement>>, lower::MeshSplit<'_>)>,
-) -> Result<(HostShader, Option<u32>, Option<MeshOutput>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1258,12 +1244,7 @@ fn emit_program_mode(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
-    let (mesh_compute, linked_outputs, split) = mesh_compute.map_or((None, None, lower::MeshSplit::None),
-        |(indexed, outputs, split)| (Some(indexed), outputs, split));
-    let mut outputs = match linked_outputs {
-        Some(outputs) => outputs,
-        None => sig(FourCC::OSG1)?,
-    };
+    let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -1325,24 +1306,6 @@ fn emit_program_mode(
         }
         _ => 0,
     };
-    let mesh_output = if let Some(indexed) = mesh_compute {
-        let crate::native::StageIo::Ms(ms) = &native.io else {
-            return Err(ShaderError::Unsupported {
-                offset: 0,
-                what: "mesh compute translation of a non-mesh program",
-            });
-        };
-        Some(MeshOutput {
-            threads: ms.threads,
-            vertices: ms.max_vertices,
-            primitives: ms.max_primitives,
-            vertex_dwords: mesh_compute::packed_dwords(&outputs),
-            primitive_dwords: mesh_compute::packed_dwords(&prims),
-            indexed,
-        })
-    } else {
-        None
-    };
     let parts = lower::Parts {
         native,
         p,
@@ -1353,20 +1316,13 @@ fn emit_program_mode(
         outputs,
         prims,
         mesh_stride,
+        mesh_compute: matches!(native.io, crate::native::StageIo::Ms(_)) && lower::mesh_as_compute(),
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || match mesh_output {
-        Some(output) => lower::lower_with_mesh(&parts, Some(output), split),
-        None => lower::lower(&parts),
-    })?;
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: if matches!(split, lower::MeshSplit::Vertex(_)) {
-            HwStage::Vs
-        } else if mesh_compute.is_some() {
-            HwStage::Cs
-        } else {
-            native.stage
-        },
+        stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1391,8 +1347,9 @@ fn emit_program_mode(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_out: l.mesh_out,
     };
-    Ok((shader, wave_size, mesh_output))
+    Ok((shader, wave_size))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
@@ -1536,604 +1493,4 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::loop_report_enabled;
-    use std::ffi::OsStr;
-
-    fn enabled(value: &str) -> bool {
-        loop_report_enabled(Some(OsStr::new(value)))
-    }
-
-    #[test]
-    fn loop_report_is_disabled_only_by_trimmed_zero() {
-        // Unset, and the literal `0` -- with the trailing space cmd keeps
-        // (`set LARP_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
-        assert!(!loop_report_enabled(None), "unset");
-        for value in ["0", "0 ", " 0", " 0\r"] {
-            assert!(!enabled(value), "{value:?} should disable the loop report");
-        }
-        // Any other set value enables it, as documented -- the literal `0`
-        // is the only off word here, so even `off` and the empty value do.
-        for value in ["1", "", "00", "0 0", "off"] {
-            assert!(enabled(value), "{value:?} should enable the loop report");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
-        use std::os::unix::ffi::OsStrExt;
-        // Not the literal `0`, so it enables, as any other set value does.
-        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
-        use std::os::windows::ffi::OsStringExt;
-        // `0` with a lone surrogate in it: not the literal `0`, so it
-        // enables, as any other set value does.
-        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
-        assert!(loop_report_enabled(Some(&value)));
-    }
-}
-
-/// The wave-wide retry ([`widen`]) of SCC of a mask operation joined with a scalar test behind a
-/// per-lane skip (`lower.rs`: "SCC of a mask operation ... joined with a scalar test"), in thread
-/// groups of one console wave and of several, with and without a group barrier in the skipped
-/// region.
-#[cfg(test)]
-mod widen_tests {
-    use super::{HostShader, ShaderError};
-    use crate::native::{
-        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
-        UsedResource,
-    };
-    use crate::{io, ir, resource, structure};
-
-    const S_ENDPGM: u32 = 0xBF81_0000;
-    const S_BARRIER: u32 = 0xBF8A_0000;
-    const VCC_LO: u32 = 106;
-    const EXEC_LO: u32 = 126;
-
-    /// SOP1 `s_mov_b32 sdst, src0`.
-    const fn s_mov_b32(sdst: u32, src0: u32) -> u32 {
-        0xBE80_0000 | sdst << 16 | 0x03 << 8 | src0
-    }
-
-    /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0`.
-    const fn s_load_dwordx4(dst: u32, base: u32) -> [u32; 2] {
-        [0x3D << 26 | 0x02 << 18 | dst << 6 | (base >> 1), 125 << 25]
-    }
-
-    /// The per-lane skip around a mask operation whose SCC ("some lane is left") is read after
-    /// the join, as the compiler writes it: `v_cmp_eq_u32 vcc, 0, v0` (lane 0), `s_and_saveexec`
-    /// into `s[20..]` (its SCC, no lane, is what the skip brings), `s_cbranch_execz` over the
-    /// region, in the region `s_and` of VCC and EXEC into `s[22..]` (its SCC: some lane), then
-    /// `s_cselect_b32 s23, 1, 0` after the join, EXEC restored, and `v0 = s23`. `barrier`: an
-    /// `s_barrier` in the region after the `s_and`.
-    fn scc_after_skip(wave64: bool, barrier: bool) -> Vec<u32> {
-        let (saveexec, and, or) = if wave64 {
-            (0x24, 0x0F, 0x11)
-        } else {
-            (0x3C, 0x0E, 0x10)
-        };
-        let mut body = vec![
-            // v_cmp_eq_u32 vcc, 0, v0
-            0x7C00_0000 | 0xC2 << 17 | 128,
-            // s_and_saveexec s20, vcc
-            0xBE80_0000 | 20 << 16 | saveexec << 8 | VCC_LO,
-            // s_cbranch_execz over the region
-            0xBF80_0000 | 8 << 16 | (1 + u32::from(barrier)),
-            // s_and s22, vcc, exec
-            0x8000_0000 | and << 23 | 22 << 16 | EXEC_LO << 8 | VCC_LO,
-        ];
-        if barrier {
-            body.push(S_BARRIER);
-        }
-        body.extend([
-            // s_cselect_b32 s23, 1, 0
-            0x8000_0000 | 0x0A << 23 | 23 << 16 | 128 << 8 | 129,
-            // s_or exec, exec, s20
-            0x8000_0000 | or << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
-            // v_mov_b32 v0, s23
-            0x7E00_0000 | 0x001 << 9 | 23,
-        ]);
-        body
-    }
-
-    /// A loop that shrinks EXEC on each backedge, with a barrier in its header or at its exit.
-    fn scc_in_loop(wave64: bool, barrier_in_header: bool) -> Vec<u32> {
-        let mov = if wave64 { 0x04 } else { 0x03 };
-        let and = if wave64 { 0x0F } else { 0x0E };
-        let inner = scc_after_skip(wave64, false);
-        let mut body = vec![
-            // Save the original EXEC in s[24..].
-            0xBE80_0000 | 24 << 16 | mov << 8 | EXEC_LO,
-        ];
-        let header = body.len();
-        if barrier_in_header {
-            body.push(S_BARRIER);
-        }
-        // s_cbranch_execz to the exit, past the inner skip, the EXEC update and the backedge.
-        body.push(0xBF88_0000 | (inner.len() as u32 + 3));
-        body.extend(inner);
-        body.extend([
-            // v_cmp_eq_u32 vcc, 1, v0; s_and exec, vcc, exec
-            0x7C00_0000 | 0xC2 << 17 | 129,
-            0x8000_0000 | and << 23 | EXEC_LO << 16 | EXEC_LO << 8 | VCC_LO,
-        ]);
-        // s_branch back to the header.
-        let backedge = header as i32 - (body.len() as i32 + 1);
-        body.push(0xBF82_0000 | u32::from(backedge as u16));
-        // Restore the original EXEC at reconvergence.
-        body.push(0xBE80_0000 | EXEC_LO << 16 | mov << 8 | 24);
-        if !barrier_in_header {
-            body.push(S_BARRIER);
-        }
-        body
-    }
-
-    struct Built {
-        native: NativeProgram,
-        p: ir::Program,
-        st: structure::Structured,
-        res: resource::Resources,
-        io: io::Io,
-    }
-
-    fn empty_container() -> crate::dxbc::Container<'static> {
-        crate::dxbc::Container {
-            digest: [0; 16],
-            version: (0, 0),
-            size: 0,
-            parts: Vec::new(),
-            raw: &[],
-        }
-    }
-
-    fn build_fixture(body: &[u32], threads: u32, wave64: bool) -> Built {
-        let mut words = vec![s_mov_b32(5, 0x80)];
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
-        words.extend_from_slice(body);
-        // buffer_store_dword v0, off, s[8:11], 0
-        words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | (8 >> 2) << 16]);
-        words.push(S_ENDPGM);
-        let native = NativeProgram {
-            stage: HwStage::Cs,
-            wave64,
-            vgprs: 8,
-            layout: vec![
-                RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 4,
-                    slot: 1,
-                },
-            ],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 1,
-            }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1,
-                threads: [threads, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let io = io::raise(&p, &native).expect("io::raise");
-        Built { native, p, st, res, io }
-    }
-
-    fn validate_dxil(dxil: &[u8]) {
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        static VALIDATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let default = super::validator::Validator::default_path();
-        match super::validator::Validator::load(default.as_deref()) {
-            Ok(mut v) => {
-                let mut copy = dxil.to_vec();
-                v.validate(&mut copy).expect("DXIL validation failed");
-                let count = VALIDATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                LOGGED.call_once(|| {
-                    eprintln!("widen_tests: dxil.dll validator loaded and active (check #{count})");
-                });
-            }
-            Err(err) => {
-                assert!(
-                    !(cfg!(windows) && default.is_some()),
-                    "dxil.dll exists at {default:?} but Validator::load failed: {err}",
-                );
-            }
-        }
-    }
-
-    fn with_host_wave32<T>(host_wave32: bool, f: impl FnOnce() -> T) -> T {
-        struct Restore(Option<bool>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                super::lower::TEST_HOST_WAVE32.set(self.0);
-            }
-        }
-        let _restore = Restore(super::lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
-        f()
-    }
-
-    /// Translates `body` in a group of `threads` as [`super::emit`] does, its retries included.
-    fn emitted(body: &[u32], threads: u32, wave64: bool) -> Result<HostShader, ShaderError> {
-        let b = build_fixture(body, threads, wave64);
-        let c = empty_container();
-        super::WIDENED.set(0);
-        let shader = super::emit(&c, &b.native, &b.p, &b.st, &b.io, &b.res)?;
-        validate_dxil(&shader.dxil);
-        Ok(shader)
-    }
-
-    /// Calls [`super::widen`] directly (`initial_wide = []`).
-    fn widened(body: &[u32], threads: u32, wave64: bool) -> Result<HostShader, ShaderError> {
-        let b = build_fixture(body, threads, wave64);
-        let c = empty_container();
-        super::WIDENED.set(0);
-        let (shader, _) =
-            super::widen(&c, &b.native, &b.p, false, Some((&b.st, &b.io, &b.res)))?;
-        validate_dxil(&shader.dxil);
-        Ok(shader)
-    }
-
-    /// Derives the initial widening set the same way as `emit_forms`.
-    fn initial_wide(c: &crate::dxbc::Container<'_>, b: &Built) -> Vec<usize> {
-        super::lower::take_needs();
-        let initial = super::emit_program(c, &b.native, &b.p, &b.st, &b.io, &b.res);
-        assert!(
-            matches!(
-                &initial,
-                Err(ShaderError::Unsupported { what, .. }) if *what == super::lower::LANE_MASK
-            ),
-            "expected LANE_MASK before seeded widen, got {:?}",
-            initial.map(|_| "translated"),
-        );
-        let initial_needs = super::lower::take_needs();
-        assert!(!initial_needs.is_empty(), "LANE_MASK produced no initial_needs");
-        let initial_wide =
-            super::lower::branches_around_of(&b.p, &b.st, &b.res, &initial_needs)
-                .unwrap_or_default();
-        assert!(!initial_wide.is_empty(), "no branches around initial_needs");
-        initial_wide
-    }
-
-    /// Calls [`super::widen_with`] directly with a seeded branch set.
-    fn widened_seeded(body: &[u32], threads: u32, wave64: bool) -> Result<HostShader, ShaderError> {
-        let b = build_fixture(body, threads, wave64);
-        let c = empty_container();
-        let initial_wide = initial_wide(&c, &b);
-        super::WIDENED.set(0);
-        let (shader, _) = super::widen_with(
-            &c,
-            &b.native,
-            &b.p,
-            false,
-            initial_wide,
-            Some((&b.st, &b.io, &b.res)),
-        )?;
-        validate_dxil(&shader.dxil);
-        Ok(shader)
-    }
-
-    type Translate = fn(&[u32], u32, bool) -> Result<HostShader, ShaderError>;
-
-    const ENTRY_POINTS: [(&str, Translate); 3] =
-        [("emit", emitted), ("widen", widened), ("widen_with", widened_seeded)];
-
-    /// The test program is the case the retry is for: SCC of a mask operation
-    /// ([`structure::Structured::scc_some`]) joined behind the per-lane skip.
-    #[test]
-    fn the_test_program_joins_an_scc_of_a_mask_operation() {
-        let body = scc_after_skip(false, false);
-        let p = {
-            let mut words = vec![s_mov_b32(5, 0x80)];
-            words.extend_from_slice(&s_load_dwordx4(8, 4));
-            words.extend_from_slice(&body);
-            words.push(S_ENDPGM);
-            words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()
-        };
-        let p = ir::build(&p, false, 8).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        assert!(!st.scc_some.is_empty(), "no SCC of a mask operation in the test program");
-    }
-
-    /// In a group of one console wave the retry takes the skip wave-wide and the program
-    /// translates, a barrier in the region or not (the whole group is the wave, which enters or
-    /// does not).
-    #[test]
-    fn an_scc_join_in_a_group_of_one_wave_is_taken_wave_wide() {
-        for host_wave32 in [false, true] {
-            with_host_wave32(host_wave32, || {
-                for (threads, wave64) in [(32, false), (64, true)] {
-                    for barrier in [false, true] {
-                        let body = scc_after_skip(wave64, barrier);
-                        for (entry, translate) in ENTRY_POINTS {
-                            let result = translate(&body, threads, wave64);
-                            assert_eq!(
-                                super::WIDENED.get(),
-                                1,
-                                "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}, barrier {barrier}",
-                            );
-                            assert!(
-                                result.is_ok(),
-                                "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}, barrier {barrier}: {:?}",
-                                result.err(),
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    /// In a group of several console waves without a barrier in the region each wave takes the
-    /// skip on its own, as on the console: still taken wave-wide, as before.
-    #[test]
-    fn an_scc_join_in_a_group_of_several_waves_without_a_barrier_is_taken_wave_wide() {
-        for host_wave32 in [false, true] {
-            with_host_wave32(host_wave32, || {
-                for (threads, wave64) in [(64, false), (128, false), (128, true)] {
-                    if super::host_uses_wave32() && wave64 {
-                        continue;
-                    }
-                    let body = scc_after_skip(wave64, false);
-                    for (entry, translate) in ENTRY_POINTS {
-                        let result = translate(&body, threads, wave64);
-                        assert_eq!(
-                            super::WIDENED.get(),
-                            1,
-                            "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}",
-                        );
-                        assert!(
-                            result.is_ok(),
-                            "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}: {:?}",
-                            result.err(),
-                        );
-                    }
-                }
-            });
-        }
-    }
-
-    /// A barrier after the join, outside the region, in a group of several console waves: every
-    /// wave reaches it whichever way it went, so the skip is still taken wave-wide.
-    #[test]
-    fn an_scc_join_before_a_group_barrier_in_several_waves_is_taken_wave_wide() {
-        for host_wave32 in [false, true] {
-            with_host_wave32(host_wave32, || {
-                for (threads, wave64) in [(64, false), (128, false), (128, true)] {
-                    if super::host_uses_wave32() && wave64 {
-                        continue;
-                    }
-                    let mut body = scc_after_skip(wave64, false);
-                    body.push(S_BARRIER);
-                    for (entry, translate) in ENTRY_POINTS {
-                        let result = translate(&body, threads, wave64);
-                        assert_eq!(
-                            super::WIDENED.get(),
-                            1,
-                            "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}",
-                        );
-                        assert!(
-                            result.is_ok(),
-                            "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}: {:?}",
-                            result.err(),
-                        );
-                    }
-                }
-            });
-        }
-    }
-
-    /// With an `s_barrier` in the region, in a group of several console waves: a wave with no
-    /// lane in the region would not reach the barrier the others wait at. Not taken wave-wide
-    /// (both [`super::widen`] and seeded [`super::widen_with`] stop with
-    /// [`super::BARRIER_IN_WIDE`]); the per-lane form cannot read the SCC either, so the program
-    /// is refused, not translated into a group barrier only some waves reach.
-    #[test]
-    fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() {
-        for host_wave32 in [false, true] {
-            with_host_wave32(host_wave32, || {
-                for (threads, wave64) in [(64, false), (128, false), (128, true)] {
-                    let body = scc_after_skip(wave64, true);
-                    let r = emitted(&body, threads, wave64);
-                    match r {
-                        Err(ShaderError::Unsupported { .. }) => {}
-                        other => panic!(
-                            "host_wave32 {host_wave32}, emit, {threads} threads, wave64 {wave64}: {:?}",
-                            other.map(|_| "translated"),
-                        ),
-                    }
-                    assert_eq!(
-                        super::WIDENED.get(),
-                        0,
-                        "host_wave32 {host_wave32}, emit widened {threads} threads, wave64 {wave64}",
-                    );
-
-                    if !super::host_uses_wave32() || !wave64 {
-                        for (entry, translate) in ENTRY_POINTS.into_iter().skip(1) {
-                            let result = translate(&body, threads, wave64);
-                            assert_eq!(
-                                super::WIDENED.get(),
-                                0,
-                                "host_wave32 {host_wave32}, {entry} widened {threads} threads, wave64 {wave64}",
-                            );
-                            match result {
-                                Err(ShaderError::Unsupported { offset: 0, what })
-                                    if what == super::BARRIER_IN_WIDE_WHAT => {}
-                                other => panic!(
-                                    "host_wave32 {host_wave32}, {entry}, {threads} threads, wave64 {wave64}: expected BARRIER_IN_WIDE, got {:?}",
-                                    other.map(|_| "translated"),
-                                ),
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn a_group_barrier_in_a_widened_loop_header_is_refused_in_several_waves() {
-        for host_wave32 in [false, true] {
-            with_host_wave32(host_wave32, || {
-                for (wave_threads, wave64) in [(32, false), (64, true)] {
-                    if host_wave32 && wave64 {
-                        continue;
-                    }
-                    let body = scc_in_loop(wave64, true);
-                    let threads = wave_threads * 2;
-                    let b = build_fixture(&body, threads, wave64);
-                    let header = b
-                        .p
-                        .blocks
-                        .iter()
-                        .position(|block| block.insts.iter().any(|inst| inst.name() == "s_barrier"))
-                        .expect("loop header barrier");
-                    let wide: std::collections::HashSet<_> =
-                        initial_wide(&empty_container(), &b).into_iter().collect();
-                    assert!(wide.contains(&header), "the loop header must be widened");
-                    assert!(
-                        super::barrier_in_wide(&b.p, &b.st, &wide),
-                        "the backedge makes the header barrier conditional",
-                    );
-
-                    for (entry, translate) in ENTRY_POINTS {
-                        let result = translate(&body, threads, wave64);
-                        assert_eq!(super::WIDENED.get(), 0, "{entry} widened a loop header barrier");
-                        assert!(
-                            matches!(
-                                &result,
-                                Err(ShaderError::Unsupported { offset, what })
-                                    if entry == "emit"
-                                        || (*offset == 0 && *what == super::BARRIER_IN_WIDE_WHAT)
-                            ),
-                            "{entry}: expected barrier refusal, got {:?}",
-                            result.map(|_| "translated"),
-                        );
-                    }
-
-                    let after_loop = scc_in_loop(wave64, false);
-                    for (body, threads) in [(&body, wave_threads), (&after_loop, threads)] {
-                        for (entry, translate) in ENTRY_POINTS {
-                            let result = translate(body, threads, wave64);
-                            assert!(super::WIDENED.get() >= 1, "{entry} never widened the loop");
-                            assert!(
-                                result.is_ok(),
-                                "{entry}, host_wave32 {host_wave32}, {threads} threads, wave64 {wave64}: {:?}",
-                                result.err(),
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn barrier_in_wide_fails_closed_on_indirect_exit_and_out_of_range_wide_index() {
-        let body = scc_in_loop(false, true);
-        let mut b = build_fixture(&body, 64, false);
-        let mut wide = std::collections::HashSet::new();
-        // Out-of-range block id in `wide` must not panic.
-        wide.insert(b.p.blocks.len() + 99);
-        assert!(!super::barrier_in_wide(&b.p, &b.st, &wide));
-
-        // Indirect exit in structured metadata must fail closed (true) when a barrier exists.
-        if let Some(exit) = b.st.exits.first_mut() {
-            *exit = structure::LaneExit::Indirect;
-        }
-        wide.clear();
-        wide.insert(0);
-        assert!(super::barrier_in_wide(&b.p, &b.st, &wide));
-    }
-
-    #[test]
-    fn barrier_in_wide_catches_backedge_through_post_dominator() {
-        // CFG shape from review: d (barrier) -> body/q, body -> q, q -> d or exit.
-        // q post-dominates d so branch_regions excludes q from d's region, yet q can
-        // branch back to d on the next iteration.
-        let body = scc_in_loop(false, true);
-        let base = build_fixture(&body, 64, false);
-        let barrier_block = base
-            .p
-            .blocks
-            .iter()
-            .find(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"))
-            .expect("barrier block")
-            .clone();
-        let plain_block = base
-            .p
-            .blocks
-            .iter()
-            .find(|blk| !blk.insts.iter().any(|i| i.name() == "s_barrier"))
-            .expect("plain block")
-            .clone();
-
-        let p = ir::Program {
-            blocks: vec![barrier_block, plain_block.clone(), plain_block.clone(), plain_block],
-            wave64: false,
-            vgprs: base.p.vgprs,
-            inputs: base.p.inputs.clone(),
-        };
-        let when = base
-            .st
-            .exits
-            .iter()
-            .find_map(|e| match e {
-                structure::LaneExit::Branch { when, .. } => Some(when.clone()),
-                _ => None,
-            })
-            .expect("branch condition");
-        let mut st = base.st.clone();
-        st.exits = vec![
-            structure::LaneExit::Branch { when: when.clone(), taken: 1, not_taken: 2 },
-            structure::LaneExit::Jump(2),
-            structure::LaneExit::Branch { when, taken: 0, not_taken: 3 },
-            structure::LaneExit::End,
-        ];
-        // Verify q=2 is indeed excluded from d=0's branch region.
-        let regions = super::lower::branch_regions(&st, true).expect("structured regions");
-        let (_, region0) = regions.iter().find(|(b, _)| *b == 0).expect("region for d=0");
-        assert!(!region0[2], "post-dominator q=2 must be outside d=0's region");
-
-        let wide: std::collections::HashSet<usize> = [0].into_iter().collect();
-        assert!(
-            super::barrier_in_wide(&p, &st, &wide),
-            "backedge through post-dominator q=2 back to barrier header d=0 must be refused",
-        );
-
-        // Negative control: without the backedge from q=2 to d=0, d=0 runs once unconditionally.
-        st.exits[2] = structure::LaneExit::Jump(3);
-        assert!(
-            !super::barrier_in_wide(&p, &st, &wide),
-            "acyclic post-dominator q=2 -> exit must not refuse widening",
-        );
-    }
 }

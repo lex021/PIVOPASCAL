@@ -7,7 +7,8 @@ pub(crate) struct QueueGate(ID3D12Fence, Sender<()>);
 
 impl QueueGate {
     pub(crate) fn new(host: &Host, queue: usize, timeout: Duration) -> Self {
-        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let fence: ID3D12Fence =
+            unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         unsafe { host.queues[queue].Wait(&fence, 1) }.unwrap();
         let (cancel, stopped) = channel();
         let watchdog_fence = fence.clone();
@@ -52,7 +53,12 @@ pub(crate) fn queue_state(host: &Host, queue: usize) -> QueueState {
 }
 
 pub(crate) fn adapter_name(host: &Host) -> String {
-    let adapter = host.adapter.as_ref().expect("identify the test's D3D12 adapter");
+    let adapter = host
+        .adapter
+        .as_ref()
+        .expect("identify the test's D3D12 adapter");
     let description = unsafe { adapter.GetDesc1() }.expect("describe the test's D3D12 adapter");
-    String::from_utf16_lossy(&description.Description).trim_end_matches('\0').to_owned()
+    String::from_utf16_lossy(&description.Description)
+        .trim_end_matches('\0')
+        .to_owned()
 }

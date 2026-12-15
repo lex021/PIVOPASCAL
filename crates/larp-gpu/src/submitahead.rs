@@ -79,25 +79,48 @@ enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
     /// A queue `Signal` or `Wait`.
+    Fence(crate::queue::AheadFence),
+    #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
 }
 
 /// Pending calls in FIFO order, plus monotonic pushed/done counters.
 struct Line {
-    queue: VecDeque<(Work, Instant)>,
+    queue: VecDeque<(Work, Option<Instant>)>,
+    sleeping: bool,
     pushed: u64,
     done: u64,
     waiters: usize,
+    drain_at: u64,
+    full: usize,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0, waiters: 0 });
+const MAX_BATCH: usize = 8;
+
+impl Line {
+    fn full_limit(&self) -> bool {
+        // Count work already taken by the worker, including its private batch.
+        self.pushed - self.done >= MOST_QUEUED as u64
+    }
+
+    fn batch_size(&self) -> usize {
+        // Never delay an existing drain behind later work. With multiple overlapping
+        // drains, single-step after the first boundary until all waiters have returned.
+        let boundary = self.drain_at.saturating_sub(self.done).max(1);
+        let limit = if self.full > 0 { 2 } else { MAX_BATCH };
+        self.queue.len().min(limit).min(boundary as usize)
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), sleeping: false, pushed: 0, done: 0, waiters: 0, drain_at: u64::MAX, full: 0 });
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
-/// Signalled when the worker completes work (wakes drains and full-queue waiters).
+/// Wake producers independently of threads waiting for a completion boundary.
+static SPACE: Condvar = Condvar::new();
 static RAN: Condvar = Condvar::new();
-/// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
-static PUSHED: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
+/// Publish only idle/busy transitions under LINE. The worker's private batch
+/// remains outstanding until every callback in it returns.
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -110,7 +133,7 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    on() && BUSY.load(SeqCst)
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -145,6 +168,16 @@ const LATE_US: u64 = 8_000;
 
 static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+// Skip timestamps and statistics on quiet launches. The queue protocol is independent of telemetry.
+fn telemetry() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var("LARP_LOG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")))
+}
+
+pub(crate) fn timestamp() -> Option<Instant> {
+    telemetry().then(Instant::now)
+}
+
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
 }
@@ -167,38 +200,43 @@ fn push(work: Work) {
         run(work);
         return;
     }
+    let measure = telemetry();
     let mut line = lock();
-    if line.queue.len() >= MOST_QUEUED {
-        let began = Instant::now();
-        line.waiters += 1;
-        while line.queue.len() >= MOST_QUEUED {
-            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+    if line.full_limit() {
+        let began = measure.then(Instant::now);
+        line.full += 1;
+        while line.full_limit() {
+            line = SPACE.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        line.waiters -= 1;
-        add(FULL, 1);
-        add(FULL_US, began.elapsed().as_micros() as u64);
+        line.full -= 1;
+        if let Some(began) = began {
+            add(FULL, 1);
+            add(FULL_US, began.elapsed().as_micros() as u64);
+        }
     }
-    let wake = line.queue.is_empty();
-    line.queue.push_back((work, Instant::now()));
+    let wake = line.sleeping && line.queue.is_empty();
+    line.queue.push_back((work, measure.then(Instant::now)));
+    if line.pushed == line.done { BUSY.store(true, SeqCst); }
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
-    STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    if measure { STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed); }
     drop(line);
     if wake { GIVEN.notify_one(); }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
-pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
-    add(CALLS, 1);
-    add(LISTS, ahead.lists() as u64);
+pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Option<Instant>) {
+    if began.is_some() {
+        add(CALLS, 1);
+        add(LISTS, ahead.lists() as u64);
+    }
     push(Work::Lists(ahead));
-    add(TAKE_US, began.elapsed().as_micros() as u64);
+    if let Some(began) = began { add(TAKE_US, began.elapsed().as_micros() as u64); }
 }
 
 /// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
-pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
-    add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+pub(crate) fn push_fence(call: crate::queue::AheadFence) {
+    if telemetry() { add(OTHER, 1); }
+    push(Work::Fence(call));
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -211,27 +249,52 @@ pub(crate) fn drain(why: Drain) {
 }
 
 fn wait_all(why: Drain) {
-    let began = Instant::now();
+    let began = timestamp();
     let mut line = lock();
     let target = line.pushed;
     if line.done >= target {
         return;
     }
     line.waiters += 1;
+    line.drain_at = line.drain_at.min(target);
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     line.waiters -= 1;
+    if line.waiters == 0 { line.drain_at = u64::MAX; }
     drop(line);
-    add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    if let Some(began) = began {
+        add(DRAINS + 2 * why as usize, 1);
+        add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    }
 }
 
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::Fence(call) => call.run(),
+        #[cfg(test)]
         Work::Call(call) => call(),
     }
+}
+
+#[inline]
+fn run_one(work: Work, at: Option<Instant>) {
+    let began = at.map(|at| {
+        let now = Instant::now();
+        let delay = now.duration_since(at).as_micros() as u64;
+        add(RUNS, 1);
+        add(DELAY_US, delay);
+        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+        if delay > LATE_US { add(LATE, 1); }
+        now
+    });
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+        // Mirror the title-thread FFI boundary where unwinding is impossible.
+        tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
+        std::process::abort();
+    }
+    if let Some(began) = began { add(RUN_US, began.elapsed().as_micros() as u64); }
 }
 
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
@@ -244,42 +307,48 @@ fn worker() {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    let mut batch = VecDeque::with_capacity(MOST_QUEUED);
+    let mut line = lock();
+    let spare = MOST_QUEUED.saturating_sub(line.queue.len());
+    line.queue.reserve(spare);
     loop {
-        let (work, at) = {
-            let mut line = lock();
-            while line.queue.is_empty() {
-                line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
-            }
+        // Publish completion and take the next item under one lock. Never run callbacks locked.
+        while line.queue.is_empty() {
+            line.sleeping = true;
+            line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line.sleeping = false;
+        }
+        let n = if line.queue.len() == 1 {
             let Some((work, at)) = line.queue.pop_front() else { continue };
-            (work, at)
+            drop(line);
+            run_one(work, at);
+            1
+        } else {
+            let n = line.batch_size();
+            if n == line.queue.len() {
+                std::mem::swap(&mut batch, &mut line.queue);
+            } else {
+                batch.extend(line.queue.drain(..n));
+            }
+            drop(line);
+            while let Some((work, at)) = batch.pop_front() {
+                run_one(work, at);
+            }
+            n
         };
-        let delay = at.elapsed().as_micros() as u64;
-        add(RUNS, 1);
-        add(DELAY_US, delay);
-        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
-        if delay > LATE_US {
-            add(LATE, 1);
+        line = lock();
+        line.done += n as u64;
+        if line.done == line.pushed { BUSY.store(false, SeqCst); }
+        if line.full != 0 { SPACE.notify_all(); }
+        if line.waiters != 0 && line.done >= line.drain_at {
+            if line.waiters == 1 { RAN.notify_one(); } else { RAN.notify_all(); }
         }
-        let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
-            // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
-            std::process::abort();
-        }
-        add(RUN_US, began.elapsed().as_micros() as u64);
-        let wake = {
-            let mut line = lock();
-            line.done += 1;
-            DONE.store(line.done, SeqCst);
-            line.waiters != 0
-        };
-        if wake { RAN.notify_all(); }
     }
 }
 
 /// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if !on() || !telemetry() || frames <= 0.0 {
         return;
     }
     let s: [u64; N] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
@@ -351,5 +420,58 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn private_batch_counts_towards_limit_and_stops_at_drain() {
+        let mut line = super::Line {
+            queue: (0..12).map(|_| (Work::Call(Box::new(|| {})), None)).collect(),
+            pushed: 64, done: 0, waiters: 0, sleeping: false, drain_at: u64::MAX, full: 0,
+        };
+        assert!(line.full_limit());
+        assert_eq!(line.batch_size(), super::MAX_BATCH);
+        line.drain_at = 3;
+        assert_eq!(line.batch_size(), 3);
+        line.full = 1;
+        assert_eq!(line.batch_size(), 2);
+        line.done = 3;
+        assert_eq!(line.batch_size(), 1);
+        assert!(!line.full_limit());
+    }
+
+    #[test]
+    fn in_flight_batch_is_busy_until_worker_returns() {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        push(Work::Call(Box::new(move || {
+            entered.send(()).unwrap();
+            gate.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        })));
+        started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(super::BUSY.load(super::SeqCst));
+        resume.send(()).unwrap();
+        wait_all(Drain::Present);
+        let line = super::lock();
+        assert_eq!(super::BUSY.load(super::SeqCst), line.done != line.pushed);
+    }
+
+    #[test]
+    fn producers_keep_local_order_across_drains_and_idle_wakeups() {
+        let producers: Vec<_> = (0..4).map(|_| std::thread::spawn(|| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            for round in 0..64 {
+                for step in 0..80 {
+                    let out = Arc::clone(&seen);
+                    push(Work::Call(Box::new(move || {
+                        out.lock().unwrap().push(round * 80 + step);
+                    })));
+                }
+                wait_all(Drain::Fence);
+                assert_eq!(seen.lock().unwrap().len(), (round + 1) * 80);
+                std::thread::yield_now();
+            }
+            assert!(seen.lock().unwrap().iter().copied().eq(0..64 * 80));
+        })).collect();
+        for producer in producers { producer.join().unwrap(); }
     }
 }

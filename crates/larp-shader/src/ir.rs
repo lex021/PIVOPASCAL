@@ -21,23 +21,18 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// they name no machine register.
+/// no machine instruction names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
     Scc,
     V(u8),
-    /// Bit 9 of HW_REG_MODE, which scalar instructions set for the entire wave.
-    ModeIeee,
 }
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
-/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
-/// into moves) may carry it and the codes above it; elsewhere the IR refuses
-/// them.
+/// The first scalar code past the machine's (0-127): see [`Reg`].
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -164,28 +159,7 @@ impl Inst {
 /// Decodes `code` and builds its SSA form; `vgprs` is the program's VGPR
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
-///
-/// The IR is the program's alone but for one step: on a host of 32-lane waves
-/// ([`crate::emit::host_uses_wave32`]) a scalar pair parked in lanes that hold other scalars
-/// elsewhere moves as a pair ([`unspill`], [`site_pairs`]; #432, for the tiled shadow programs
-/// there). A host of 64-lane waves gets the IR it had before that, to the byte of its DXIL,
-/// until the step has been measured on such a host. Every translation builds its IR once
-/// (`spill::build`), before any form of the program is tried, so the answer is the host's
-/// (lane pairs, which lower as for 64 lanes, come later). The host's wave is part of every
-/// shader cache key. #432's other IR changes are in the stripped forms
-/// ([`without_early_outs`], [`without_skips`]), which only a 32-lane host makes
-/// (`emit::emit_forms`).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    build_on(code, wave64, vgprs, crate::emit::host_uses_wave32())
-}
-
-/// [`build`] for a host of 32-lane waves (`host_wave32`) or any other.
-pub(crate) fn build_on(
-    code: &[u8],
-    wave64: bool,
-    vgprs: u16,
-    host_wave32: bool,
-) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -208,8 +182,7 @@ pub(crate) fn build_on(
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let webs = host_wave32.then_some(flows.as_slice());
-    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
+    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -229,7 +202,6 @@ pub(crate) fn build_on(
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
-    let mut writes_ieee = false;
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -260,7 +232,6 @@ pub(crate) fn build_on(
             };
         }
         if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
-            writes_ieee |= writes.last() == Some(&Reg::ModeIeee);
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -274,13 +245,6 @@ pub(crate) fn build_on(
                 reads: unset(reads),
                 writes: unset(writes),
             });
-        }
-    }
-    if writes_ieee {
-        for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
-            if inst.name() == "v_med3_f32" {
-                inst.reads.push((Reg::ModeIeee, NONE));
-            }
         }
     }
     link(&mut blocks);
@@ -303,7 +267,7 @@ pub(crate) fn build_on(
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which name no machine register), and
+/// names, then codes from [`PARKED`] up, which no machine word can hold), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -318,13 +282,11 @@ pub(crate) fn build_on(
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
 /// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
-/// Magalhães). Those are looked for only with `flows` (each instruction's way on): [`build`]
-/// gives them on a host of 32-lane waves. Without them every such lane moves one scalar at a
-/// time, as all did before #432.
+/// Magalhães).
 fn unspill(
     list: &mut [gfx10::Instruction],
     leaders: &[usize],
-    flows: Option<&[Flow]>,
+    flows: &[Flow],
     wave64: bool,
     lanes: u8,
     vgprs: u16,
@@ -400,7 +362,7 @@ fn unspill(
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc | Reg::ModeIeee => {}
+                    Reg::Scc => {}
                 }
             }
         }
@@ -513,57 +475,33 @@ fn unspill(
         codes.push(((reg, lane), c));
         codes.push(((reg, lane + 1), c + 1));
     }
-    let mut webs = match flows {
-        Some(flows) => {
-            let graph = BlockGraph::new(list, leaders, flows);
-            let candidates: Vec<(u8, u32)> = slots
-                .iter()
-                .copied()
-                .filter(|&(reg, lane)| {
-                    let near =
-                        [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
-                    wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
-                })
-                .collect();
-            site_webs(&candidates, &parks, &partner, &graph)
-        }
-        None => Vec::new(),
-    };
-    // A code of its own for every parked lane that has none yet, from the codes `left` has free.
-    let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
-        let mut out = Vec::new();
-        for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
-            let c = (108..=123)
-                .chain((0..105).rev())
-                .chain(past..255)
-                .find(|&c| left[c])?;
-            left[c] = false;
-            out.push((slot, c as u8));
-        }
-        Some(out)
-    };
-    // The webs take their pairs first. If they don't all get one, or leave a lane without a
-    // code, no web keeps any: their sites move one scalar at a time like the others.
-    let mut after_webs = free;
-    let web_codes: Option<Vec<u8>> = webs.iter().map(|_| take_pair(&mut after_webs)).collect();
-    let fitted = web_codes.and_then(|c| Some((c, single_codes(after_webs)?)));
-    let singles = match fitted {
-        Some((web_codes, singles)) => {
-            for (web, c) in webs.iter_mut().zip(web_codes) {
-                web.code = c;
-            }
-            singles
-        }
-        None => {
-            webs.clear();
-            let Some(singles) = single_codes(free) else {
-                return Vec::new();
-            };
-            singles
-        }
-    };
-    codes.extend(singles);
+    let graph = BlockGraph::new(list, leaders, flows);
+    let candidates: Vec<(u8, u32)> = slots
+        .iter()
+        .copied()
+        .filter(|&(reg, lane)| {
+            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+        })
+        .collect();
+    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
+    for web in &mut webs {
+        let Some(c) = take_pair(&mut free) else {
+            return Vec::new();
+        };
+        web.code = c;
+    }
     let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
+    for &slot in &slots {
+        if codes.iter().any(|c| c.0 == slot) {
+            continue;
+        }
+        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
+            return Vec::new();
+        };
+        free[c] = false;
+        codes.push((slot, c as u8));
+    }
     let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {
@@ -1130,20 +1068,13 @@ fn leave_out(p: &Program, blocks: &mut [Block], b: usize, next: usize) {
     }
 }
 
-/// Whether the stripped forms of the program being translated keep the `s_cbranch_execz`
-/// branches they leave out as marks and keep a wave with no lane left there from the region
-/// behind them: for the programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The
-/// stripped forms of other programs leave such a wave to walk the region like any other (its
-/// scalar loads and loops on whatever its registers hold). An early-out over a far jump
-/// (`s_cbranch_execnz`, [`early_out_continuation`]) has no mark either way: a wave with no
-/// lane left there walks the rest of the program.
+/// Whether the stripped forms of the program being translated keep the branches they leave
+/// out as marks and keep a wave with no lane left there from the region behind them: for the
+/// programs `emit::by_hash::STRIPPED_GONE` names ([`with_gone`]). The stripped forms of other
+/// programs leave such a wave to walk the region like any other (its scalar loads and loops on
+/// whatever its registers hold).
 pub(crate) fn gone_on() -> bool {
     GONE.get()
-}
-
-thread_local! {
-    /// See [`gone_on`].
-    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1151,19 +1082,16 @@ thread_local! {
     static STALL_GUARD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`note_still_wide`].
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`loops_open`].
+    static LOOPS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`gone_on`].
+    static GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
-/// in front of a region that reads lanes and has any loop): for a console wave64 compute
-/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
-/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
-/// of a loop that provably never ends for a wave with no lane is kept either way.
 pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
 
-/// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
-/// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let before = STALL_GUARD_OFF.replace(true);
     let wide = STILL_WIDE.replace(false);
@@ -1172,9 +1100,24 @@ pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (r, STILL_WIDE.replace(wide))
 }
 
-/// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
 pub(crate) fn note_still_wide() {
     STILL_WIDE.set(true);
+}
+
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
+/// being translated, when it also keeps its left-out branches as marks ([`gone_on`]): for the
+/// programs `emit::by_hash::LOOPS_OPEN` names ([`with_loops_open`]). Others keep it, as the
+/// water program it was written for (CS_TransmissionVolumetrics_Tiled) needs.
+pub(crate) fn loops_open() -> bool {
+    LOOPS_OPEN.get()
+}
+
+/// Runs `f` with [`loops_open`] for the program being translated on this thread.
+pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LOOPS_OPEN.replace(on);
+    let r = f();
+    LOOPS_OPEN.set(before);
+    r
 }
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
@@ -1682,11 +1625,8 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
+        decided_cycle(start.clone()) || cautious && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1716,7 +1656,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for phi in &join.phis {
             let scalar = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc | Reg::ModeIeee => true,
+                Reg::Scc => true,
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
@@ -1850,8 +1790,8 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255, MODE.IEEE.
-const REGS: usize = 256 + 1 + 256 + 1;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
+const REGS: usize = 256 + 1 + 256;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1859,7 +1799,6 @@ fn index(reg: Reg) -> usize {
         Reg::S(c) => usize::from(c),
         Reg::Scc => 256,
         Reg::V(r) => 257 + usize::from(r),
-        Reg::ModeIeee => 513,
     }
 }
 
@@ -1867,9 +1806,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        257..=512 => Reg::V((i - 257) as u8),
-        513 => Reg::ModeIeee,
-        _ => unreachable!("register index outside RegSet"),
+        _ => Reg::V((i - 257) as u8),
     }
 }
 
@@ -1883,36 +1820,11 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order. Ported from slatefield's
-/// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of registers.
+/// In [`Reg`] order, which is also index order.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    let (mut word, mut bits) = (0, set[0]);
-    std::iter::from_fn(move || loop {
-        if bits != 0 {
-            let at = word * 64 + bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            return (at < REGS).then(|| reg_at(at));
-        }
-        word += 1;
-        bits = *set.get(word)?;
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn sparse_members_match_a_full_scan_in_register_order() {
-    let verify = |set: RegSet| {
-        let scan = (0..REGS).filter(|&i| (set[i / 64] >> (i % 64)) & 1 != 0).map(reg_at);
-        assert!(members(&set).eq(scan));
-    };
-    verify([0; REGS.div_ceil(64)]);
-    verify([u64::MAX; REGS.div_ceil(64)]); // Includes padding in the final word.
-    let mut spread = [0; REGS.div_ceil(64)];
-    for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
-        insert(&mut spread, reg_at(i));
-        verify(spread);
-    }
+    (0..REGS)
+        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
+        .map(reg_at)
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -2296,10 +2208,8 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
-    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
-    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2309,7 +2219,7 @@ fn effects(
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
     );
     match fields {
-        Fields::Sop { dst, src, imm } => {
+        Fields::Sop { dst, src, .. } => {
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -2341,17 +2251,6 @@ fn effects(
             }
             if writes_scc(inst.encoding, name) {
                 w.push(Reg::Scc);
-            }
-            match name {
-                "s_setreg_imm32_b32" | "s_setreg_b32"
-                    if imm.and_then(gfx10::mode_bits).is_some_and(|bits| bits.contains(&gfx10::MODE_IEEE)) =>
-                {
-                    w.push(Reg::ModeIeee);
-                }
-                "s_getreg_b32" if imm.and_then(gfx10::mode_bits) == Some(gfx10::MODE_IEEE..gfx10::MODE_IEEE + 1) => {
-                    r.push(Reg::ModeIeee);
-                }
-                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {
@@ -2435,11 +2334,8 @@ fn effects(
                 regs(c, &mut w)?;
             }
             match name {
-                "v_swap_b32" | "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32"
-                | "v_fmac_f16" | "v_mac_f16" => {
-                    if name == "v_swap_b32" {
-                        regs(&v.src[0], &mut w)?;
-                    }
+                "v_swap_b32" => {
+                    regs(&v.src[0], &mut w)?;
                     if let Some(d) = &v.dst {
                         regs(d, &mut r)?;
                     }
@@ -2633,22 +2529,15 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
-/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
-fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it.
+fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
-            // destination can encode a code past the machine's, which names
-            // no register.
-            let limit = match code {
-                ..PARKED => 128,
-                _ if allow_parked => 256,
-                _ => return Err(()),
-            };
+            // scalar (`unspill`) within those past them.
+            let limit = if code < PARKED { 128 } else { 256 };
             if end > limit {
                 return Err(());
             }

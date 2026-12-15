@@ -84,7 +84,7 @@ const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Symbol {
+enum Symbol {
     Cross,
     Circle,
     Square,
@@ -93,13 +93,9 @@ pub(super) enum Symbol {
 
 /// What an icon becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Redraw {
+enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
-    /// Replace a face letter, retaining its original disc.
-    FaceLabel(&'static str),
-    /// A labelled round button (Switch Plus/Minus).
-    Button(&'static str),
     /// The back shape becomes a tag in the frame's colour and the front
     /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
@@ -610,18 +606,6 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
-        Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
-        Redraw::Button(text) => {
-            let center = middle(frame);
-            let half = across * 0.30;
-            let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
-            let mut bodies = vec![
-                gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
-                drawn(&lettering(text, glyphs, room)?.concat())?,
-            ];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
-            bodies
-        }
         Redraw::Stick(text) => {
             let [x, y] = CELL_MIDDLE;
             let disc = stick_disc.unwrap_or(across);
@@ -751,19 +735,8 @@ pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    redraw_as(movie, glyph, "LR123", "PlayStation", redraw)
-}
-
-/// Shared frame-preserving geometry for controller labels and symbols.
-pub(super) fn redraw_as(
-    movie: &[u8],
-    glyph: &dyn Fn(char) -> Option<Glyph>,
-    characters: &str,
-    style: &str,
-    redraw: fn(&'static [PadControl]) -> Option<Redraw>,
-) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = characters
+    let glyphs: HashMap<char, Glyph> = "LR123"
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
@@ -787,12 +760,11 @@ pub(super) fn redraw_as(
             let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
             tracing::info!(
                 icon = number,
-                style,
                 ?redraw,
                 shapes = shapes.len(),
                 back = ?colour(shapes.first()),
                 front = ?colour(shapes.last()),
-                "prompts: controller icon"
+                "prompts: PlayStation icon"
             );
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })

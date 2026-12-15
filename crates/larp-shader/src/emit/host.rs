@@ -12,14 +12,16 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+/// A host device for the checks. One is shared by every thread of a batch
+/// (`larp` `translate`): `ID3D12Device` is `Send` and `Sync` in the
+/// `windows` crate and D3D12 devices are free-threaded, pipeline and root
+/// signature creation included. The one thing the threads share beyond
+/// that is the debug layer's message queue, with `LARP_D3D12_DEBUG` only:
+/// `Host::explained` reads and clears it, so two compute pipelines
+/// refused at once can carry each other's messages, or none.
 pub struct Host {
     pub device: ID3D12Device,
 }
-
-/// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
-/// can crash the test process).
-#[cfg(test)]
-pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -314,20 +316,19 @@ impl Host {
         vs: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
-        self.pipeline_with_geometry(root, vs, ps, None)
+        self.pipeline_with_gs(root, vs, None, ps)
     }
 
-    /// The diagnostic graphics pipeline, optionally with a generated
-    /// geometry stage such as Pascal's barycentric adapter.
-    pub fn pipeline_with_geometry(
+    /// [`Host::pipeline_with`] with a geometry stage between the vertex and
+    /// pixel stages (the rectangle or barycentrics stage).
+    pub fn pipeline_with_gs(
         &self,
         root: &ID3D12RootSignature,
         vs: &[u8],
-        ps: &[u8],
         gs: Option<&[u8]>,
+        ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
-        let mut inputs = sig(vs, FourCC::ISG1)?;
-        inputs.sort_by_key(|e| (e.row.unwrap_or(u32::MAX), e.col));
+        let inputs = sig(vs, FourCC::ISG1)?;
         let names: Vec<CString> = inputs
             .iter()
             .map(|e| CString::new(e.name.clone()).unwrap())
@@ -358,9 +359,9 @@ impl Host {
                 pShaderBytecode: ps.as_ptr().cast(),
                 BytecodeLength: ps.len(),
             },
-            GS: gs.map_or_else(D3D12_SHADER_BYTECODE::default, |code| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: code.as_ptr().cast(),
-                BytecodeLength: code.len(),
+            GS: gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: gs.as_ptr().cast(),
+                BytecodeLength: gs.len(),
             }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
@@ -612,5 +613,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        mesh_out: None,
     }
 }

@@ -1,4 +1,4 @@
-//! The overlay's font: our own glyphs for the printable ASCII characters,
+//! The overlay's font: our own glyphs for printable ASCII and Russian letters,
 //! five pixels wide and nine high (seven above the baseline, two below
 //! it), drawn here by hand. `#` is a pixel set; rows top to bottom, split
 //! by `/`. [`glyph`] smooths them to ten by eighteen (Scale2x), which
@@ -110,6 +110,75 @@ pub(crate) const HEIGHT: usize = 9;
 /// The glyph of `c` as rows of bits (bit 4 the left column), a box for
 /// what the font does not have.
 fn rows(c: char) -> [u8; HEIGHT] {
+    match c {
+        'А' => return [14, 17, 17, 31, 17, 17, 17, 0, 0],
+        'Б' => return [31, 16, 16, 30, 17, 17, 30, 0, 0],
+        'В' => return [30, 17, 17, 30, 17, 17, 30, 0, 0],
+        'Г' => return [31, 16, 16, 16, 16, 16, 16, 0, 0],
+        'Д' => return [6, 10, 10, 10, 10, 10, 31, 17, 0],
+        'Е' => return [31, 16, 16, 30, 16, 16, 31, 0, 0],
+        'Ё' => return [10, 0, 31, 16, 30, 16, 31, 0, 0],
+        'Ж' => return [21, 21, 21, 14, 21, 21, 21, 0, 0],
+        'З' => return [14, 17, 1, 6, 1, 17, 14, 0, 0],
+        'И' => return [17, 17, 19, 21, 25, 17, 17, 0, 0],
+        'Й' => return [10, 4, 17, 19, 21, 25, 17, 0, 0],
+        'К' => return [17, 18, 20, 24, 20, 18, 17, 0, 0],
+        'Л' => return [7, 9, 9, 9, 9, 9, 17, 0, 0],
+        'М' => return [17, 27, 21, 21, 17, 17, 17, 0, 0],
+        'Н' => return [17, 17, 17, 31, 17, 17, 17, 0, 0],
+        'О' => return [14, 17, 17, 17, 17, 17, 14, 0, 0],
+        'П' => return [31, 17, 17, 17, 17, 17, 17, 0, 0],
+        'Р' => return [30, 17, 17, 30, 16, 16, 16, 0, 0],
+        'С' => return [14, 17, 16, 16, 16, 17, 14, 0, 0],
+        'Т' => return [31, 4, 4, 4, 4, 4, 4, 0, 0],
+        'У' => return [17, 17, 17, 15, 1, 2, 28, 0, 0],
+        'Ф' => return [4, 14, 21, 21, 21, 14, 4, 0, 0],
+        'Х' => return [17, 17, 10, 4, 10, 17, 17, 0, 0],
+        'Ц' => return [18, 18, 18, 18, 18, 18, 31, 1, 0],
+        'Ч' => return [17, 17, 17, 15, 1, 1, 1, 0, 0],
+        'Ш' => return [21, 21, 21, 21, 21, 21, 31, 0, 0],
+        'Щ' => return [21, 21, 21, 21, 21, 21, 31, 1, 0],
+        'Ъ' => return [24, 8, 8, 14, 9, 9, 14, 0, 0],
+        'Ы' => return [17, 17, 17, 29, 21, 21, 29, 0, 0],
+        'Ь' => return [16, 16, 16, 30, 17, 17, 30, 0, 0],
+        'Э' => return [14, 17, 1, 7, 1, 17, 14, 0, 0],
+        'Ю' => return [18, 21, 21, 29, 21, 21, 18, 0, 0],
+        'Я' => return [15, 17, 17, 15, 5, 9, 17, 0, 0],
+        'а' => return [0, 0, 14, 1, 15, 17, 15, 0, 0],
+        'б' => return [3, 12, 16, 30, 17, 17, 14, 0, 0],
+        'в' => return [0, 0, 30, 17, 30, 17, 30, 0, 0],
+        'г' => return [0, 0, 31, 16, 16, 16, 16, 0, 0],
+        'д' => return [0, 0, 6, 10, 10, 10, 31, 17, 0],
+        'е' => return [0, 0, 14, 17, 31, 16, 14, 0, 0],
+        'ё' => return [10, 0, 14, 17, 31, 16, 14, 0, 0],
+        'ж' => return [0, 0, 21, 21, 14, 21, 21, 0, 0],
+        'з' => return [0, 0, 30, 1, 6, 1, 30, 0, 0],
+        'и' => return [0, 0, 17, 19, 21, 25, 17, 0, 0],
+        'й' => return [10, 4, 17, 19, 21, 25, 17, 0, 0],
+        'к' => return [0, 0, 17, 18, 28, 18, 17, 0, 0],
+        'л' => return [0, 0, 7, 9, 9, 9, 17, 0, 0],
+        'м' => return [0, 0, 17, 27, 21, 17, 17, 0, 0],
+        'н' => return [0, 0, 17, 17, 31, 17, 17, 0, 0],
+        'о' => return [0, 0, 14, 17, 17, 17, 14, 0, 0],
+        'п' => return [0, 0, 31, 17, 17, 17, 17, 0, 0],
+        'р' => return [0, 0, 30, 17, 17, 17, 30, 16, 16],
+        'с' => return [0, 0, 15, 16, 16, 16, 15, 0, 0],
+        'т' => return [0, 0, 31, 4, 4, 4, 4, 0, 0],
+        'у' => return [0, 0, 17, 17, 17, 17, 15, 1, 14],
+        'ф' => return [4, 4, 14, 21, 21, 21, 14, 4, 4],
+        'х' => return [0, 0, 17, 10, 4, 10, 17, 0, 0],
+        'ц' => return [0, 0, 18, 18, 18, 18, 31, 1, 0],
+        'ч' => return [0, 0, 17, 17, 15, 1, 1, 0, 0],
+        'ш' => return [0, 0, 21, 21, 21, 21, 31, 0, 0],
+        'щ' => return [0, 0, 21, 21, 21, 21, 31, 1, 0],
+        'ъ' => return [0, 0, 24, 8, 14, 9, 14, 0, 0],
+        'ы' => return [0, 0, 17, 17, 29, 21, 29, 0, 0],
+        'ь' => return [0, 0, 16, 16, 30, 17, 30, 0, 0],
+        'э' => return [0, 0, 30, 1, 7, 1, 30, 0, 0],
+        'ю' => return [0, 0, 18, 21, 29, 21, 18, 0, 0],
+        'я' => return [0, 0, 15, 17, 15, 5, 9, 0, 0],
+        _ => {}
+    }
     let code = c as u32;
     if !(0x20..0x7F).contains(&code) {
         return [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F, 0, 0];
@@ -174,253 +243,11 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
-/// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
-/// greyscale coverage mask (0..=255) using Windows GDI, cached per character
-/// and size. Returns `None` on non-Windows targets or if GDI setup fails.
-pub(super) fn rasterize_unicode(
-    c: char,
-    width_px: u32,
-    height_px: u32,
-    traditional_cjk: bool,
-) -> Option<Vec<u8>> {
-    #[cfg(windows)]
-    {
-        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (c, width_px, height_px, traditional_cjk);
-        None
-    }
-}
-
-#[cfg(windows)]
-mod windows_gdi {
-    use std::collections::HashMap;
-    use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
-
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        size: u32,
-        width: i32,
-        height: i32,
-        planes: u16,
-        bit_count: u16,
-        compression: u32,
-        size_image: u32,
-        x_pels_per_meter: i32,
-        y_pels_per_meter: i32,
-        clr_used: u32,
-        clr_important: u32,
-    }
-
-    #[repr(C)]
-    struct BitmapInfo {
-        header: BitmapInfoHeader,
-        colors: [u32; 1],
-    }
-
-    #[repr(C)]
-    struct GdiSize {
-        cx: i32,
-        cy: i32,
-    }
-
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
-        fn DeleteDC(hdc: *mut c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut c_void,
-            info: *const BitmapInfo,
-            usage: u32,
-            bits: *mut *mut c_void,
-            section: *mut c_void,
-            offset: u32,
-        ) -> *mut c_void;
-        fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
-        fn DeleteObject(object: *mut c_void) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        fn CreateFontW(
-            height: i32,
-            width: i32,
-            escapement: i32,
-            orientation: i32,
-            weight: i32,
-            italic: u32,
-            underline: u32,
-            strikeout: u32,
-            charset: u32,
-            out_precision: u32,
-            clip_precision: u32,
-            quality: u32,
-            pitch_and_family: u32,
-            face: *const u16,
-        ) -> *mut c_void;
-        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-        fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
-        fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
-        fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
-        fn GdiFlush() -> i32;
-    }
-
-    const TRANSPARENT: i32 = 1;
-    const ANTIALIASED_QUALITY: u32 = 4;
-    const FW_NORMAL: i32 = 400;
-
-    fn installed(families: &[&str]) -> Vec<u16> {
-        let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        // SAFETY: self-owned DC and font objects, deleted before returning.
-        let found = unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
-                return wide(families[0]);
-            }
-            let found = families.iter().copied().find(|family| {
-                let asked = wide(family);
-                let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, 0, 0, asked.as_ptr());
-                if font.is_null() {
-                    return false;
-                }
-                let old = SelectObject(dc, font);
-                if old.is_null() {
-                    DeleteObject(font);
-                    return false;
-                }
-                let mut got = [0u16; 64];
-                let len = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
-                SelectObject(dc, old);
-                DeleteObject(font);
-                let len = usize::try_from(len).unwrap_or(0).min(got.len());
-                let got = String::from_utf16_lossy(&got[..len]);
-                got.trim_end_matches('\0').eq_ignore_ascii_case(family)
-            });
-            DeleteDC(dc);
-            found
-        };
-        wide(found.unwrap_or(families[0]))
-    }
-
-    fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
-        static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if larp_core::i18n::char_width(c) == 2 {
-            if traditional_cjk {
-                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
-            } else {
-                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
-            }
-        } else {
-            LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
-        }
-    }
-
-    type CacheKey = (char, u32, u32, bool);
-
-    pub(super) fn rasterize(
-        c: char,
-        width_px: u32,
-        height_px: u32,
-        traditional_cjk: bool,
-    ) -> Option<Vec<u8>> {
-        if width_px == 0 || height_px == 0 {
-            return None;
-        }
-        static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (c, width_px, height_px, traditional_cjk);
-        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(hit.clone());
-        }
-
-        let face = face_for(c, traditional_cjk);
-        let mut utf16 = [0u16; 2];
-        let units = c.encode_utf16(&mut utf16);
-        let count = units.len() as i32;
-
-        // Font height slightly below cell height so ascenders/descenders fit cleanly.
-        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
-
-        let info = BitmapInfo {
-            header: BitmapInfoHeader {
-                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                width: width_px as i32,
-                height: -(height_px as i32),
-                planes: 1,
-                bit_count: 32,
-                compression: 0,
-                size_image: 0,
-                x_pels_per_meter: 0,
-                y_pels_per_meter: 0,
-                clr_used: 0,
-                clr_important: 0,
-            },
-            colors: [0],
-        };
-
-        let mut alpha = Vec::new();
-        // SAFETY: DC, DIB section, and font are owned by this call and released before return.
-        let ok = unsafe {
-            let dc = CreateCompatibleDC(std::ptr::null_mut());
-            if dc.is_null() {
-                return None;
-            }
-            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
-            if bmp.is_null() || bits_ptr.is_null() {
-                if !bmp.is_null() {
-                    DeleteObject(bmp);
-                }
-                DeleteDC(dc);
-                return None;
-            }
-            let old_bmp = SelectObject(dc, bmp);
-            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
-            if font.is_null() {
-                SelectObject(dc, old_bmp);
-                DeleteObject(bmp);
-                DeleteDC(dc);
-                return None;
-            }
-            let old_font = SelectObject(dc, font);
-
-            let total = (width_px * height_px) as usize;
-            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, 0x00FF_FFFF);
-
-            let mut extent = GdiSize { cx: 0, cy: 0 };
-            GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
-            let x = ((width_px as i32 - extent.cx) / 2).max(0);
-            let y = ((height_px as i32 - extent.cy) / 2).max(0);
-            TextOutW(dc, x, y, units.as_ptr(), count);
-            GdiFlush();
-
-            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
-            alpha.reserve(total);
-            for &pixel in raw {
-                let r = (pixel >> 16) & 0xFF;
-                let g = (pixel >> 8) & 0xFF;
-                let b = pixel & 0xFF;
-                let lum = ((r + 2 * g + b) / 4) as u8;
-                alpha.push(lum);
-            }
-
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            SelectObject(dc, old_bmp);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-            true
-        };
-
-        if !ok {
-            return None;
-        }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
-        Some(alpha)
+#[test]
+fn russian_glyphs_are_drawable() {
+    for ch in ('А'..='я').chain(['Ё', 'ё']) {
+        assert_ne!(rows(ch), rows(' '));
+        assert_ne!(rows(ch), rows('□'));
+        assert!(rows(ch).iter().all(|&row| row < 32));
     }
 }

@@ -63,10 +63,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
+use windows::core::Interface;
 
 const PAGE: usize = 64 << 10;
 
@@ -98,7 +99,6 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
-    bytes: u64,
     places: HashMap<usize, Place>,
 }
 
@@ -154,24 +154,9 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
 pub(crate) fn gone(object: usize, address: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    if !s.members.get(&address).is_some_and(|m| m.object == object) {
-        return;
+    if s.members.get(&address).is_some_and(|m| m.object == object) {
+        s.members.remove(&address);
     }
-    s.members.remove(&address);
-    let mut retired = Vec::new();
-    let members = &s.members;
-    s.layouts.retain(|layout| {
-        if layout.range.0 <= address && address < layout.range.1
-            && members.range(layout.range.0..layout.range.1).next().is_none()
-        {
-            retired.extend(layout.heaps.iter().cloned());
-            false
-        } else {
-            true
-        }
-    });
-    drop(g);
-    drop(retired);
 }
 
 /// Where the host copy of the texture at `address`, of host description
@@ -241,85 +226,36 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn layout_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
-    placement == current && live.contains(&range)
-}
-
-#[test]
-fn obsolete_alias_layouts_are_not_kept_by_an_address_reused_at_reset() {
-    assert!(layout_live(2, (10, 20), 2, &[(10, 20)]));
-    assert!(!layout_live(1, (10, 20), 2, &[(10, 20)]));
-    assert!(!layout_live(2, (10, 20), 2, &[(30, 40)]));
-    assert!(!layout_live(2, (10, 20), 2, &[]));
-}
-
-pub(crate) fn prune_layouts() {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let (placement, live) = crate::regions::pool_snapshot();
-    let mut retired = Vec::new();
-    let before = s.layouts.len();
-    for layout in std::mem::take(&mut s.layouts) {
-        if layout_live(layout.placement, layout.range, placement, &live) {
-            s.layouts.push(layout);
-        } else {
-            retired.push(layout);
-        }
-    }
-    s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
-    s.members.retain(|address, _| live.iter().any(|&(base, end)| base <= *address && *address < end));
-    let left = s.layouts.len();
-    drop(g);
-    if !retired.is_empty() {
-        let retired_bytes: u64 = retired.iter().map(|layout| layout.bytes).sum();
-        tracing::info!(retired_layouts = before - left, retired_mib = retired_bytes >> 20, live_layouts = left, "alias pool: released obsolete layout owners");
-        drop(retired);
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-fn live_counts() -> (u64, u64, u64) {
-    let g = state();
-    g.as_ref().map_or((0, 0, 0), |s| (
-        s.layouts.len() as u64, s.members.len() as u64, s.layouts.iter().map(|l| l.bytes).sum(),
-    ))
-}
-
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    crate::regions::pool_range_of(address)?;
+    let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
+    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
-    let mut placement = crate::regions::pool_placements();
-    let mut range = crate::regions::pool_range_of(address)?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        let (current, live) = crate::regions::pool_snapshot();
-        placement = current;
-        range = live.iter().copied().find(|&(base, end)| base <= address && address < end)?;
-        s.layouts.retain(|l| layout_live(l.placement, l.range, placement, &live));
-        s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
-        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-            if s.refused.contains(&(range.0, range.1, placement)) {
+        // The layouts of placements before this one go, and of reservations
+        // the title freed: their heaps stay with what is still placed in
+        // them.
+        let live = crate::regions::pool_ranges();
+        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        if s.refused.contains(&(range.0, range.1, placement)) {
+            return None;
+        }
+        match lay_out(&s.members, range, placement) {
+            Ok(layout) => s.layouts.push(layout),
+            Err(Why::Busy) => {
+                COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
             }
-            match lay_out(&s.members, range, placement) {
-                Ok(layout) => s.layouts.push(layout),
-                Err(Why::Busy) => {
-                    COUNT[BUSY].fetch_add(1, Relaxed);
-                    return None;
-                }
-                Err(Why::NoHeap) => {
-                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                    s.refused.push((range.0, range.1, placement));
-                    return None;
-                }
+            Err(Why::NoHeap) => {
+                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                s.refused.push((range.0, range.1, placement));
+                return None;
             }
         }
-    }
-    if crate::regions::pool_placements() != placement || crate::regions::pool_range_of(address) != Some(range) {
-        return None;
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
@@ -366,6 +302,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -407,7 +346,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -417,9 +370,43 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
+    // that share a console physical page usually overlap on only part of their bytes,
+    // and the title reads retained bytes from the non-overlapping part even across an
+    // UNDEFINED barrier. Allowing arbitrary host overlap overwrote those bytes and
+    // produced bright red/blue/purple outlines along water edges and silhouettes over
+    // water. Limit host overlap to each pair's common console bytes scaled to host size.
+    let limit_overlap = alias_overlap_limit();
+    let common: Vec<Vec<u64>> = if limit_overlap {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, lo, hi) in &one.spans {
+                on_page.entry(page).or_default().push((i, lo, hi));
+            }
+        }
+        let mut c = vec![vec![0u64; ones.len()]; ones.len()];
+        for there in on_page.values() {
+            for &(i, a0, a1) in there {
+                for &(j, b0, b1) in there {
+                    if i != j && a1.min(b1) > a0.max(b0) {
+                        c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                    }
+                }
+            }
+        }
+        c
+    } else {
+        Vec::new()
+    };
+    let allow = |i: usize, j: usize| -> u64 {
+        if !limit_overlap {
+            return u64::MAX;
+        }
+        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+    };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // with it, by no more than the common-byte limit above.
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -432,7 +419,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at
+                        || from >= at + one.size
+                        || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -470,15 +463,23 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        // The pool's members are the title's render targets and depth
-        // buffers; with a host copy each they are committed and tagged by
-        // `crate::resource` (`residency::for_texture_flags`), placed here
-        // they take their heap's priority, which is theirs (high) unless
-        // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
-        if crate::residency::alias_pool() {
-            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
-        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        // larpcity #3789 / #4650: the pool's members are the title's render targets and
+        // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
+        // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
+        // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
+        // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
+        // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
+        // turns it off).
+        if alias_pool_high()
+            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single valid heap pageable and matching priority pointer.
+            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -503,7 +504,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, bytes: held, places })
+    Ok(Layout { range, placement, heaps, places })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -540,15 +541,14 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
-    let (live_layouts, members, live_bytes) = live_counts();
+    let members = state().as_ref().map_or(0, |s| s.members.len());
     tracing::debug!(
-        "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; {live_layouts} live layouts, {} MB in their heaps; layouts made {}, the last \
+        "memory of the alias pool, shared on the host (on: {}): {members} title objects in it now; layouts made {}, the last \
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
          pages' table was busy {}, heaps refused {}",
         u8::from(crate::cardmem::share_pool()),
-        live_bytes >> 20,
         c[LAID_OUT],
         LAST[0].load(Relaxed),
         LAST[1].load(Relaxed) >> 20,
@@ -561,4 +561,52 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
+/// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
+fn alias_pool_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
+        on
+    })
+}
+
+/// Whether alias-pool host overlaps are bounded to each pair's common console bytes
+/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
+        on
+    })
+}
+
+/// Maximum host byte overlap allowed between two alias-pool members that share `common`
+/// console bytes, scaled to the smaller of each member's host size fraction.
+fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scaled = |bytes: u64, size: u64| {
+        (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
+    };
+    scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::allowed_overlap;
+
+    #[test]
+    fn allowed_overlap_scales_common_console_bytes_to_host_size() {
+        // 1 MiB shared out of a 4 MiB (host 4 MiB) and 2 MiB (host 3 MiB) member -> min(1 MiB, 1.5 MiB) = 1 MiB.
+        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
+        // Zero common bytes allows zero host overlap even if pages touch.
+        assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        // Full overlap caps at the smaller member's host size.
+        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
 }
