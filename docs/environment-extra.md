@@ -247,6 +247,45 @@ Do not use diagnostics, capture or test switches as FPS presets. Use the same ga
 | `LARP_ROOT` | Script-derived directory | Windows launcher directory | Internal root used by the bundled batch files. | Configuration paths only; not a user switch. |
 | `LARP_OLD_CP` | Saved Windows code page | Internal | Saves the old console code page while the launcher reads a path. | No FPS effect. |
 
+### Public Pascal renderer and proxy
+
+| Variable | Values | Default outside preset | What it does | Performance impact |
+|---|---|---|---|---|
+| `LARP_BOUNDED_REFILL` | 0, off to disable | On | Coordinates upload heap growth and retries. | Can reduce competing refills and memory-pressure stalls. |
+| `LARP_CARD_CSV` | Directory path | Unset | Writes GPU timing CSVs when card timings are enabled. | Diagnostic only; keep off for acceptance. |
+| `LARP_COLD_SKIP` | 0, off to disable | On | Skips known-clean 2 MiB ranges on eligible shadow refreshes. | Reduces CPU scan work on clean large ranges. |
+| `LARP_CORNER_DEPTH_PREPASS` | 1 or comma-separated pixel hashes | Off | Enables a depth prepass for allowlisted, compatible Corner pipelines. | Adds a pass; may cut pixel work where overdraw is high. |
+| `LARP_CORNER_PIXEL` | 1 | Off | Enables selected compiler optimizations on two Corner pixel shaders. | Can reduce repeated shader work; no isolated result. |
+| `LARP_CULL_FIRST` | 0, off to disable | On | Protects recognized culling chains and allows a bounded proxy retry. | Can stall while a pipeline builds; protects geometry and culling correctness. |
+| `LARP_DISPLAY_SIZE` | host or WxH | Unset | Overrides the reported display size. | May alter output workload; match actual resolution in tests. |
+| `LARP_DSTORAGE_SIDE_BY_SIDE` | 0 to disable | On when eligible | Allows parallel reads for eligible DirectStorage files. | Can change streaming throughput and hitching. |
+| `LARP_DYNAMIC_CHUNK` | Slots; 0 disables | 0 | Reserves dynamic descriptor slots in chunks per recording thread. | Trades unused slots for fewer heap locks. |
+| `LARP_FAST_ADDRESS` | 1 | Off | Enables selected shader address and binding optimizations. | Can reduce shader address work; shader-dependent. |
+| `LARP_GPU_DETILE` | 1 | Off | Enables eligible GPU-side detiling. | Moves work to the GPU; compare transfer and queue time. |
+| `LARP_NATIVE_COMPUTE` | 1 | Off | Opts selected heavy compute shaders into targeted compiler optimizations. | Measure the affected dispatches; no general gain established. |
+| `LARP_NOMESH085_LIGHT` | 1 | Off | Builds ambient lighting with the NoMesh 0.8.5 preset. | Changes appearance and shader work; compare matching output. |
+| `LARP_PASCAL_CONTACT` | 1 | Off | Builds the Pascal contact variant of the ambient shader. | Changes lighting work; no isolated result. |
+| `LARP_PROFILE_HYBRID` | Path to mesh/pixel hash pairs | Unset | Relabels matching GPU timing rows as Hybrid. | Diagnostic classification; does not select the render path. |
+| `LARP_PROFILE_TUNED` | 1 | Off | Enables guarded reuse and hoisting on selected shader hashes. | May remove repeated shader work; no universal speedup. |
+| `LARP_SUBMIT_AHEAD` | 1, true, on | Off | Offloads ordered title submissions when late submission is available. | Can overlap CPU preparation and GPU work; timing mode can disable it. |
+| `LARP_TILE_HEAPS` | 0 to disable | On | Uses separate tiled card heaps where applicable. | Affects allocation and residency behavior; monitor VRAM pressure. |
+| `LARP_VISIBILITY_BUFFER` | 1 | Off | Enables the visibility buffer integration with the proxy. | Trades additional passes and scratch memory for potential material reuse. |
+| `LARP_WAVE_ROUTES` | 1 | Off | Enables wave-based routing for the supported mesh paths. | Depends on shader and device prerequisites. |
+| `LARP_VISIBILITY_ADAPTIVE` | 0 to disable | On in proxy | Enables the proxy adaptive path eligibility and routing rules. | Changes path selection; maintain matched image settings. |
+| `LARP_ROUTE_COST` | 0 to disable | On when Adaptive is on | Lets the proxy sample GPU times and select among eligible routes. | Switching off changes both route rules and timing overhead. |
+| `LARP_PRECORNER` | 0 to disable | On in proxy | Allows compatible preconverted geometry pipeline creation. | Can move work to compact indices and a vertex shader. |
+| `LARP_PRECORNER_INDIRECT` | 0, 1, 2, 3 | 1 | Controls the indirect PreCorner path; modes 2 and 3 allow different classes of uncounted singletons. | Changes route coverage; potential gain depends on workload. |
+| `LARP_VISIBILITY_MIN_INDICES` | Minimum indices | 65536 | Sets the workload floor for the proxy visibility/material path. | Lower values can add pass and clear overhead for small draws. |
+| `LARP_SCENE_VISIBILITY` | 1 | Off | Allows compatible scene packets to share visibility preparation. | Can reduce repeated setup when the packets are compatible. |
+| `LARP_CUTOUT_BATCH` | 0 to disable | On in proxy | Enables eligible cutout preconversion with matching assets and states. | Can reduce repeated geometry work; compare alpha edges. |
+| `LARP_VISIBILITY_WORLD` | 0 to disable | On in proxy | Allows compatible world shader pairs to use visibility routing. | Changes compute, raster and material workload. |
+| `LARP_VISIBILITY_WORLD_INDIRECT_SAMPLES` | Minimum sample count | Maximum u32 | Sets the sample gate for world visibility with unknown indirect workload. | Lower values can expose more indirect draws to extra passes. |
+| `LARP_COMPUTE_MATERIAL` | Minimum static texture operations; 0 disables | 0 | Enables the experimental compute material path above a threshold. | Trades raster material work for GPU compute and memory traffic. |
+| `LARP_MESHLET_FILTER` | 1–64; unset disables | Off | Sets the meshlet-filter threshold for the supported 32-lane path. | Adds filtering work; may reduce later geometry and raster work. |
+| `LARP_MATERIAL_MIN_SLOTS` | Slot count; 0 disables unfiltered path | 16 | Sets the minimum for unfiltered material tile dispatches. | Avoids setup cost for small batches. |
+| `LARP_WORLD_COMPACT` | 0 to disable | On in proxy | Initializes world binning and supporting compaction paths. | Uses extra scratch and setup; can reduce downstream material work. |
+| `LARP_GPU_PHASES` | 1 | Off unless gpuprof.txt is present | Enables full proxy GPU timing in addition to selective routing samples. | Can perturb frame time; keep off for acceptance. |
+
 ### Darner compatibility aliases
 
 | Legacy variable | Current variable | Precedence |

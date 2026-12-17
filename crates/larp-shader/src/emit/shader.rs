@@ -870,7 +870,7 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt()
+        let passes = (super::shader_opt() | super::by_hash::corner_passes(super::by_hash::current_hash()))
             & super::bitcode::opt::MODULE
             & !super::by_hash::disabled_shader_opt(super::by_hash::current_hash());
         if passes != 0 {

@@ -703,13 +703,19 @@ mod tests {
     #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        // Pascal keeps near textures unless the card is also over target.
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2]);
+        let mut both = Pressure::default();
+        let combined = Sample { card_over: true, ..PRESSED };
+        assert_eq!(run(&mut both, combined, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert!(run(&mut both, CALM, LOWER_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut both, CALM, 1), [3]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
         assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
-        assert_eq!(run(&mut p, CALM, 1), [3]);
+        assert_eq!(run(&mut p, CALM, 1), [1]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);

@@ -1090,7 +1090,7 @@ mod gpu {
         let host = device(false).expect("D3D12 hardware device");
         let value = 0xBEEF_1234;
         let typed = Typed { slot, format: DXGI_FORMAT_R16G16B16A16_UINT,
-            stride: 8 | VIEW_INTEGER, read: Some([value, 0]) };
+            stride: 8 | VIEW_INTEGER, view: TestView::Read([value, 0]) };
         let cases = [slot * 32, high * 32, (high - 1) * 32, u32::MAX].map(|index| [0, 0, 0, index]);
         let got = run(&host, &shader, &cases, Some(typed), Some((high, limit, slot))).unwrap();
         assert_eq!(got, [value, value, 0, 0]);
@@ -2592,7 +2592,7 @@ mod gpu {
                     .expect("NVIDIA FMA norm_quotient shader must validate");
             }
             let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
-            let got = run(&host, &shader, &cases, None).expect("NVIDIA hardware run");
+            let got = run(&host, &shader, &cases, None, None).expect("NVIDIA hardware run");
             for ([a, ..], got) in cases.iter().zip(got) {
                 let (m, d, negative) = if signed {
                     let top = (1i32 << (bits - 1)) - 1;
@@ -2819,12 +2819,12 @@ mod gpu {
         if let Ok(host) = device(false) {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
             let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
-            let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
+            let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None, None).expect("hardware mbcnt_lo");
             assert_eq!(got[0], 5, "hardware v_mbcnt_lo(-1, 5) on lane 0 must be 5");
 
             let hi_body = [0xD766_0000u32, 193 | ((128 + 7) << 9)];
             let hi_shader = build_cs_with(&hi_body, false, [32, 1, 1], false, false);
-            let got = run(&host, &hi_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_hi");
+            let got = run(&host, &hi_shader, &[[0, 0, 0, 0]], None, None).expect("hardware mbcnt_hi");
             assert_eq!(got[0], 7, "hardware v_mbcnt_hi(-1, 7) on lane 0 must be 7");
         }
     }
@@ -3615,7 +3615,7 @@ mod gpu {
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(host) = device(false) {
             let pattern = [0xDEADBEEFu32, 0x7FC0_0001, 0x8000_0000, 0x1234_5678];
-            let got = run(&host, &shader, &[pattern], None).expect("hardware rawBufferLoad.i32");
+            let got = run(&host, &shader, &[pattern], None, None).expect("hardware rawBufferLoad.i32");
             assert_eq!(
                 got[0], pattern[0],
                 "hardware rawBufferLoad.i32 must preserve exact raw integer bits"
@@ -4649,13 +4649,13 @@ mod gpu {
             if !supports_wave32 {
                 continue;
             }
-            let got = run(&host, &shader, &cases, None)
+            let got = run(&host, &shader, &cases, None, None)
                 .unwrap_or_else(|e| panic!("{label} P4-4 readfirstlane/ballot: {e}"));
             assert_eq!(
                 got, expected,
                 "{label}: P4-4 readfirstlane_pair + ballot_dedup mismatch"
             );
-            let got_partial = run(&host, &partial_shader, &partial_cases, None)
+            let got_partial = run(&host, &partial_shader, &partial_cases, None, None)
                 .unwrap_or_else(|e| panic!("{label} P4-4 partial-wave wave_wide: {e}"));
             assert_eq!(
                 got_partial, partial_expected,
@@ -4740,9 +4740,9 @@ mod gpu {
         if !supports_wave32 {
             return;
         }
-        let got = run(&host, &ge, &ge_cases, None).expect("cached readfirstlane, s0 <= v0");
+        let got = run(&host, &ge, &ge_cases, None, None).expect("cached readfirstlane, s0 <= v0");
         assert_eq!(got, ge_expected, "cached-ballot readfirstlane, lanes s0..63");
-        let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
+        let got = run(&host, &lt, &lt_cases, None, None).expect("cached readfirstlane, s0 > v0");
         assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
     }
 }

@@ -133,6 +133,13 @@ def scan_source():
         names.update(bare.findall(code))
         if path.suffix == ".sh":
             names.update(re.findall(r"^\s*export ([A-Za-z_][A-Za-z0-9_]*)=", code, re.M))
+    pascal_tools = ROOT / "tools/pascal-corner"
+    launcher = (pascal_tools / "Start-Pascal.ps1").read_text(encoding="utf-8")
+    names.update(re.findall(r"\b(LARP_[A-Z0-9_]+)\s*=", launcher))
+    for path in (pascal_tools / "proxy").rglob("*"):
+        if path.suffix in (".h", ".cpp"):
+            names.update(re.findall(r'GetEnvironmentVariableA\("(LARP_[A-Z0-9_]+)"',
+                                    path.read_text(encoding="utf-8")))
     return names - NOT_SETTINGS
 
 

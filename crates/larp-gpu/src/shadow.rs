@@ -3202,6 +3202,7 @@ impl Shadow {
                 let asking = std::time::Instant::now();
                 let copied_opt = WATCH_SCRATCH.with(|cell| {
                     let mut written = cell.borrow_mut();
+                    if self.cold_range(first, last) { return Some(0); }
                     let now = crate::watch::writes_into(first, last, &mut written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -3295,6 +3296,7 @@ impl Shadow {
             let asking = std::time::Instant::now();
             let copied_opt = WATCH_SCRATCH.with(|cell| {
                 let mut written = cell.borrow_mut();
+                if self.cold_range(from, to) { return Some(0); }
                 let now = crate::watch::writes_into(from, to, &mut written)?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3374,7 +3376,22 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    // Only on a submission whose ahead journal covers the full range.
+    fn cold_range(&self, from: usize, to: usize) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if to.saturating_sub(from) < 32 * PAGE ||
+            !crate::perf_flags::env_bool(&ON, "LARP_COLD_SKIP", "skip clean 2 MiB ranges") {
+            return false;
+        }
+        let base = self.start as usize / PAGE;
+        let first = from / PAGE;
+        if first < base { return false; }
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.get(first-base..to.div_ceil(PAGE)-base)
+            .is_some_and(|stamps| crate::watch::cold_fresh(first, stamps))
+    }
+
+    /// Copies title memory [from, to), cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
@@ -4127,9 +4144,9 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 
-pub(crate) fn trim_uploads(finished: u64, now: u64) {
+pub(crate) fn trim_uploads(finished: u64, now: u64, pressure: bool) {
     let released = match OWNED_SENDS.try_lock() {
-        Ok(mut sends) => sends.staging.trim(finished, now),
+        Ok(mut sends) => sends.staging.trim_with_pressure(finished, now, pressure),
         Err(_) => return,
     };
     if !released.is_empty() {

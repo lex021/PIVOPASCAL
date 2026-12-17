@@ -831,6 +831,8 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 #[derive(Default)]
 struct State {
+    cadence: crate::fgcadence::Cadence,
+    last_present: Option<std::time::Instant>,
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
@@ -921,7 +923,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    if wanted == 0 || frame == 0 {
+        state.cadence = Default::default();
+        state.last_present = None;
+    }
+    let now = std::time::Instant::now();
+    let cadence = state.last_present.replace(now).is_none_or(|last| state.cadence.observe(now.duration_since(last)).is_some());
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && cadence);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.

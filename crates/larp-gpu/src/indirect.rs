@@ -292,6 +292,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
+            // Indirect root constant + dispatch, then a GPU-resident record count.
+            if ((has_count & 16u) != 0u) {
+                uint activeParts = (groups.y != 0u && groups.z != 0u) ? (groups.x + 65534u) / 65535u : 0u;
+                for (uint j = 0; j < activeParts; ++j) {
+                    uint startX = j * 65535u;
+                    uint at = dst_at + j * 4u;
+                    dst_args[at] = startX;
+                    dst_args[at + 1u] = min(groups.x - startX, 65535u);
+                    dst_args[at + 2u] = groups.y;
+                    dst_args[at + 3u] = groups.z;
+                }
+                dst_args[dst_at + SPLIT * 4u] = activeParts;
+                return;
+            }
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
@@ -1012,12 +1026,17 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    bound_split_mode(list, src, false)
+}
+
+pub(crate) const PART_COUNT_AT: u64 = SPLIT as u64 * 16;
+pub(crate) fn bound_split_mode(list: &HostList, src: (&ID3D12Resource, u64), packed: bool) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = if packed { PART_COUNT_AT + 4 } else { u64::from(SPLIT) * PART_BYTES };
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | if packed { 16 } else { 0 }).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -1470,6 +1489,8 @@ mod clamp_shader_tests {
 
         // 2. Test compute split (IN_PARTS) for 115,200 groups in x.
         let (split_src, split_src_p) = make_shared(256);
+        let (packed_dst, packed_p) = make_shared(256);
+        let (packed_budget, _) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
@@ -1560,6 +1581,10 @@ mod clamp_shader_tests {
                 IN_PARTS,
             ));
             assert!(record_clamp_at(
+                &clamp, &list, (&packed_dst, 0), packed_budget.GetGPUVirtualAddress(),
+                (&split_src, 0), None, (2, 12, 1), IN_PARTS | 16,
+            ));
+            assert!(record_clamp_at(
                 &clamp,
                 &list,
                 (&mesh_dst, 0),
@@ -1609,6 +1634,8 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            assert_eq!(std::slice::from_raw_parts(packed_p, 8), &[0, 65_535, 1, 1, 65_535, 49_665, 1, 1]);
+            assert_eq!(*packed_p.add(16), 2);
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);

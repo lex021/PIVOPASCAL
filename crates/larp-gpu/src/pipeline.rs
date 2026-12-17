@@ -64,6 +64,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// A compute program's role in the Pascal indirect-light stand-in.
     pub(crate) ambient: Option<crate::ambient::Role>,
+    pub(crate) cull: bool,
     container: Vec<u8>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -173,6 +174,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
@@ -230,6 +232,7 @@ impl Shader {
                     translated: OnceLock::from(Some(translated)),
                     quad: OnceLock::new(),
                     mesh: OnceLock::new(),
+                    cull: false,
                     ambient: None,
                 });
                 let compute = make_stage("compute", native_half(cs, programs));
@@ -267,6 +270,7 @@ impl Shader {
                     translated: OnceLock::from(Some(native_half(host, programs))),
                     quad: OnceLock::new(),
                     mesh: OnceLock::new(),
+                    cull: false,
                     ambient: None,
                 });
                 Ok([stage("compute", indices, programs.clone()), stage("vertex", vertex, programs)])
@@ -290,6 +294,7 @@ impl Shader {
                 translated: OnceLock::from(Some(native_half(shader, programs))),
                 quad: OnceLock::new(),
                 mesh: OnceLock::new(),
+                cull: false,
                 ambient: None,
             });
             host::HostPipeline::new(&[compute], None, false).ok_or_else(|| "host refused the compute pipeline".to_owned())
@@ -549,6 +554,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        cull: false,
         ambient: None,
         container: Vec::new(),
         translated,
@@ -838,6 +844,7 @@ pub(crate) fn set_live_skips(value: &str) {
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<String> {
+    if shaders.iter().any(|s| s.cull) { return None; }
     if LIVE_SKIP_SET.load(std::sync::atomic::Ordering::Acquire) {
         let live = LIVE_SKIP_HASHES.lock().unwrap_or_else(|e| e.into_inner());
         let hashes = live.as_ref()?;

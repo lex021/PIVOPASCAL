@@ -1,32 +1,66 @@
+![PIVOPASCAL — Adaptive rendering for Pascal GPUs](docs/visuals/pivopascal.png)
+
 # PIVOPASCAL
 
-PIVOPASCAL is an experimental fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer for Windows. This fork targets NVIDIA Pascal GPUs without native mesh-shader support, with the GeForce GTX 1070 Ti as the reference card.
+A Windows x64 fork of [LarpCity](https://github.com/larpcity/larp) for GeForce GTX 10 series cards without hardware mesh shaders. The reference system uses a **GTX 1070 Ti 8 GB**. Other cards remain unverified.
 
-The repository contains source code only. It does not include game files or assets. Use your own copy of the title. The executable remains `larp.exe`.
+[Windows download](#windows-download) · [Adaptive rendering](#adaptive-rendering) · [Performance](#results) · [GPU matrix](#gpu-test-matrix) · [Settings](#environment-variables) · [Diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
 
-[Results](#results-geforce-gtx-1070-ti-8-gb) · [GPU matrix](#gpu-test-matrix) · [Test plan](#expected-tests) · [Environment variables](#environment-variables) · [Code map](#repository-structure) · [Full audit](docs/pascal/performance-audit.md)
+| Choose a version | What you get |
+|---|---|
+| **[Beta 1 · Windows ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip)** | Packaged runtime and interactive launcher. The packaged preview for the Adaptive source line. |
+| **[Adaptive · source](#quick-start)** | The public Pascal source line adds GPU timing, automatic route selection, Cull First and updated lighting. These changes are not in the Beta 1 ZIP. |
 
-## Pascal work
+## Branch and release status
 
-- For compatible mesh shaders, a compute pass writes indices and a generated vertex shader evaluates vertex attributes during the draw.
-- Compatible indirect mesh work can share preparation of arguments and indices while preserving command order and resource barriers.
-- The `pascal-audit` command compares selected shader pipelines offline. Experimental async compute remains off by default.
+This branch combines the public Adaptive source at [`a817b3a`](https://github.com/lex021/PIVOPASCAL/commit/a817b3a9573dbd4bccf7582267faeb3389f1a21d) with the modular Rust launcher and the built-in **4 → 8 → 16 argument window**. The window applies only to eligible single, uncounted, read-only fallback calls. It is independent of the proxy's Adaptive route selection. The published gameplay numbers below are from the public source build before this merge; the merged branch has no new hardware result.
 
-## Results: GeForce GTX 1070 Ti 8 GB
+The newer [Submit20 Ambient Soft release (v0.3.0)](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.3.0) is distributed separately and uses a different runtime. Its launcher, settings and performance are not represented by this branch's build instructions or Adaptive results.
 
-Reference system: Pascal GTX 1070 Ti, Ryzen 7 3700X and 32 GB RAM. Replay output was 1280×720; some internal targets were 853×480. These are historical project results, not tests of the current commit.
+## Windows download
 
-![Saved-frame A/B on GTX 1070 Ti: 89.23 ms reference, 81.79 ms experimental path.](docs/pascal/figures/replay-ab.svg)
+[Download Beta 1 for Windows x64 · 103.5 MiB](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip) · [Release notes and SHA-256](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.1.0-beta.1)
 
-| Test | Result | What it establishes |
-|---|---:|---|
-| Saved-frame D3D12 replay, 16 graphics submissions | 82.52 and 86.38 ms GPU work | Repeatability range for the saved frame, not gameplay FPS. |
-| Saved-frame A/B, four samples per variant | 89.23 → 81.79 ms mean GPU work | Experimental result; unaffected submissions also varied. The full delta is not attributable to the shader. |
-| Simplified D3D12 geometry test, 524,288 triangles | 0.224 → 0.181 ms | Index-only compute plus source-reading VS reduced time in the synthetic scene. Images matched bit for bit there. |
-| Historical live Series S profiling window | 113.50–116.83 ms GPU work per frame across eight windows | Different scenes and profiler settings are not comparable to the offline runs. |
-| Current-branch GTX 1070 Ti gameplay A/B | Not run | The target remains **P95 ≤ 50 ms** between newly rendered frames on a fixed heavy route, not 20 FPS inferred from replay. |
+1. Extract the entire Windows ZIP to a writable folder on an SSD.
+2. Double-click **Run Game Pascal.cmd**.
+3. Paste your game folder or the full path to `game_scarlett_master.exe` and press Enter.
 
-See the [full performance audit](docs/pascal/performance-audit.md), [build status](docs/pascal/build-status.md), and [historical frame-budget plan](docs/pascal/frame-budget-plan.md) for methods, negative results and limitations.
+Supply your own compatible game files. The first run builds local shader and pipeline caches. Keep the extracted folder for subsequent runs. Press **F10** for settings.
+
+## Adaptive rendering
+
+The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It groups similar workloads, tries compatible routes and switches only when the measured difference clears a margin. The renderer can choose a different winner for another shader pair, viewport or batch size.
+
+| Route | Work performed |
+|---|---|
+| **Corner** | Draws the converted geometry directly. Adjacent indirect draws with matching state and no count buffer can share one call. |
+| **Hybrid** | Uses compute to prepare indices, then draws through a vertex shader. Counted commands keep their GPU count buffers. |
+| **Visibility** | Writes visible IDs and depth before resolving materials. Compatible draws can share an ID surface and a single clear. |
+
+![Estimated GPU cost for one workload on GTX 1070 Ti. Corner 58.37 µs, Hybrid 200.13 µs, Visibility 113.32 µs.](docs/visuals/routes.svg)
+
+The chart shows one routing decision from the December 13 session. Slot 6392 is a temporary workload identifier. Those timings cover a packet of GPU commands and cannot be converted to game FPS.
+
+## Results
+
+**Adaptive · GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Windows x64 · Series S**
+
+FSR 3.1.6 started with a maximum render size of **960×544** and a maximum output size of **1920×1080**. Frame generation was off. The figures below describe upscaled rendering.
+
+| Average draws per frame | Reports | Median FPS | Median frame time | P95 of report averages |
+|---|---:|---:|---:|---:|
+| 6,000–7,999 | 49 | 17.1 | 58.5 ms | 64.9 ms |
+| 8,000–9,999 | 51 | 15.2 | 65.6 ms | 72.9 ms |
+| 10,000 and up | 19 | 15.6 | 64.0 ms | 90.3 ms |
+
+These 119 reports cover intervals with at least 6,000 draws per frame in one session on December 13, 2026 through 16:53:02 UTC. Each report averages roughly five seconds. P95 describes variation between reports. Draw count alone cannot describe scene complexity. A matched comparison with Beta 1 is still pending.
+
+## What changed
+
+- **Geometry.** Cull First protects recognized depth and meshlet pipelines against intentional skips and waits for compilation. The proxy also gives an in-progress Corner build a bounded retry for compatible indirect draws.
+- **Lighting.** Gather shares cell data across 16×8 threads. The air pass reuses lighting for two adjacent slices. Reflections skip the previous image read when its blend weight is zero.
+- **Memory.** Cold Skip checks clean 2 MiB regions. Bounded Refill coordinates upload heap growth. The default streaming budget is 3,977 MiB. Use `-StreamBudget 3000` for a smaller pool.
+- **Compatibility.** The loader ignores known retired replacements. Direct CPU writes into GPU-local memory were unavailable on the reference system. Async compute and full profiling stay off.
 
 ## GPU test matrix
 
@@ -40,7 +74,7 @@ This is a test queue, not a compatibility list. VRAM values identify common or d
 |---|---|---|---|
 | GTX 1080 Ti | 11 GB | Not tested | C, S, A/B |
 | GTX 1080 | 8 GB | Not tested | C, S, A/B |
-| **GTX 1070 Ti** | **8 GB GDDR5** | Historical replay and live profiles | Current-branch C, S, A/B |
+| **GTX 1070 Ti** | **8 GB GDDR5** | Adaptive source gameplay and earlier replay; merged branch not measured | Merged-branch C, S, A/B |
 | GTX 1070 | 8 GB | Not tested | C, S, A/B |
 | GTX 1060 | 3 / regional 5 / 6 GB; 6 GB GDDR5 or GDDR5X | Not tested | C and S for each variant; separate A/B |
 | GTX 1050 Ti | 4 GB | Not tested | C, S; watch VRAM budget and paging |
@@ -94,28 +128,88 @@ Use [frame-report](tools/frame-report/README.md) and [queue-report](tools/queue-
 | [`crates/larp-gpu/`](crates/larp-gpu/) and [`crates/larp-shader/`](crates/larp-shader/) | Host D3D12 graphics, pipeline execution and shader translation. |
 | [`crates/`](crates/) | Shared configuration, game formats, PE loading and console API implementations. |
 | [`shaders/replace/`](shaders/replace/) and [`third-party/`](third-party/) | Replacement shader sources and vendored dependencies. |
+| [`crates/larp-gpu/src/meshemu/`](crates/larp-gpu/src/meshemu/) | Corner job indexing and conversion shaders; the fallback argument window is in [`draw/mesh_window.rs`](crates/larp-gpu/src/draw/mesh_window.rs). |
+| [`tools/pascal-corner/`](tools/pascal-corner/) | Adaptive proxy, converter and Windows launcher. |
 | [`tools/pascal/`](tools/pascal/) and [`tools/measure/`](tools/measure/) | Pascal archive inspection and performance analysis. |
 | [`docs/`](docs/) | Setup, troubleshooting and contributor documentation; Pascal notes are in [`docs/pascal/`](docs/pascal/). |
 
 The root [Cargo workspace](Cargo.toml) keeps shared build configuration in one place. See the [architecture guide](docs/architecture.md) for crate and module boundaries.
 
-## Building from source
+## Corner diagnostics
 
-On Windows x64, use Rustup with the repository's [pinned toolchain](rust-toolchain.toml), Visual Studio C++ Build Tools and the Windows SDK. Set `DXC` to the full path of `dxc.exe` if the build cannot find it.
+Look under `logs\` in the data root for the newest console log. The proxy writes `meshemu\meshemu.log` beside the executable.
+
+| Log entry | How to read it |
+|---|---|
+| `GPU route cost sampling=1` | Selective GPU timing is enabled. Full profiling can stay off. |
+| `GPU route samples` | Completed samples for each route. These are not draw counts. |
+| `cost route` | A winner changed. 0 means Corner, 1 means Hybrid and 2 means Visibility. An unsampled route can show 0.00 µs. |
+| `stalePSO` / `staleSig` | The proxy detected recycled object addresses and rejected stale metadata. |
+| `incompatible` / `notReady` | Root layouts differed or the Corner pipeline was unavailable. |
+| `dropped` | Cumulative skipped calls. Compare readings several seconds apart. |
+
+The Adaptive session reached 15,729,556 direct and 65,732,634 indirect Corner calls with zero proxy drops at the recorded checkpoint. This counter does not rule out missing geometry or lighting artifacts. For troubleshooting, set `LARP_ROUTE_COST` to `0` in the launcher's environment map to use the previous routing rules.
+
+## Quick start
+
+To run Adaptive, start with a separate copy of the Pascal runtime. The source ZIP requires a build. Back up your settings and saves. Close the running game before replacing the runtime files.
+
+1. [Build](#build-from-source) the executable and proxy together. Put both beside the existing `meshemu` directory. Only replace the **app-local** DLL.
+2. Copy [Run Game Pascal.cmd](tools/pascal-corner/Run%20Game%20Pascal.cmd) and [Start-Pascal.ps1](tools/pascal-corner/Start-Pascal.ps1) beside `larp.exe`. Double-click the CMD file and enter the game folder or executable path.
+3. For the reference picture settings, start with a fresh settings file or choose **default** in F10. The launcher leaves saved picture settings in place. Check the log for the actual render size, upscaler and frame generation state.
+
+To keep an existing data folder and warm cache, pass the directory **containing** `data` and `cache` as `-DataRoot`. Without it the launcher uses the runtime directory. Use PowerShell from the repository root, replacing the example paths.
 
 ```powershell
-cargo build --locked --release -p larp
+$run = @{
+    Runtime  = 'D:\Pascal\bin'
+    DataRoot = 'D:\Pascal'
+    Game     = 'D:\Games\MyGame'
+}
+.\tools\pascal-corner\Start-Pascal.ps1 @run -CheckOnly
+.\tools\pascal-corner\Start-Pascal.ps1 @run
 ```
 
-### Running a source build in place
+`-CheckOnly` checks the layout without launching. Add `-Measure` to a normal launch for per-pass GPU timings. Detailed profiling can affect frame time and writes reports under `runs`. Keep it off for ordinary play.
 
-The build produces `target\release\larp.exe` and compiles replacement shaders into `target\shader-replace\`. The source build does not bundle the Agility SDK or optional upscaler DLLs. See the [setup guide](docs/setup-and-quickstart.md) for the runtime directory layout, and [troubleshooting](docs/troubleshooting-and-crashes.md) for source-build issues. For a project-specific build, compile this fork; upstream release packages do not identify the code in this branch.
+## Build from source
+
+Use an **x64 Native Tools Command Prompt for VS 2022** with the Windows SDK, MSVC, MASM, Rust via rustup and `dxc.exe` on PATH. Build the bundled converter separately with `cargo build --manifest-path tools/pascal-corner/conv/Cargo.toml --release --locked` and copy `tools/pascal-corner/conv/target/release/meshemu-conv.exe` to `meshemu/tools/` with the DXC runtime. The toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). The proxy regression test also uses Node.js.
+
+```bat
+cargo build --locked --release -p larp
+call tools\pascal-corner\proxy\build.cmd
+call tools\pascal-corner\proxy\test.cmd
+```
+
+| Build output | Destination inside your runtime |
+|---|---|
+| `target\release\larp.exe` | `larp.exe` |
+| `tools\pascal-corner\proxy\out\d3d12.dll` | `d3d12.dll` |
+| Compatible converter and its dependencies | `meshemu\tools\meshemu-conv.exe` and adjacent libraries |
+| Local conversion cache | `meshemu\cache\` |
+| Local shader replacements | `shader-replace\` or pass `-ShaderPack` |
+| Optional FidelityFX libraries | `fsr\` |
+
+For a fresh runtime, see [LarpCity prerequisites](README.upstream.md#building-from-source) and the [Meshemu converter build](https://github.com/cicicitroen/pascal-gtx10/tree/c9ebe03ae821de851b0ec4f6c7a3b1228426157f/meshemu). Use the proxy built here after preparing the converter. In `meshemu\`, create an empty `corner.txt` and a plain ASCII `batch.txt` containing `64 64`. Keep any existing local `world` and `visibility` conversions. Without matching converted shaders, some passes will fall back or skip. The two build commands alone cannot reproduce the reference shader cache.
+
+### Optional shader pack merge
+
+[Pack preparation](tools/pascal063/README.md) · [Earlier NoMesh integration](docs/pascal-corner-nomesh-070.md) · [Merge script](tools/pascal-corner/merge.cjs)
+
+With Node.js 22+ on Windows, use an existing Pascal pack as the base and a local NoMesh 0.8.5 pack as the donor. Choose a new output directory outside both inputs.
+
+```powershell
+node tools/pascal-corner/merge.cjs .\donor .\base .\merged (Get-Command dxc.exe).Source
+```
+
+The script compares DXIL resource tables, group sizes, ray-query use and metadata. Its instruction-count heuristic cannot predict GPU speed or guarantee identical pixels. Review `merged\shader-merge.json` before using the merged pack. The reference package had 104 accepted replacements. No precompiled game shaders are distributed here.
 
 ## Environment variables
 
 <!-- BEGIN GENERATED ENVIRONMENT TABLES -->
 
-The tables below cover **398 variables and compatibility aliases**. Defaults are the reader's defaults, not launcher presets. Exact behavior can depend on the driver, hardware, title build, features and saved settings.
+The tables below cover **432 variables and compatibility aliases**. Defaults are the reader's defaults, not launcher presets. Exact behavior can depend on the driver, hardware, title build, features and saved settings.
 
 **For A/B tests:** keep image quality, output and internal resolution, cache state, driver and runtime fixed. Disable capture/validation and do not count generated frames as title FPS. “No isolated result” is not a measurement of zero cost. See [setting precedence](docs/environment-variables.md#2-environment-variables-larp_) and the [supplemental registry](docs/environment-extra.md).
 
@@ -127,7 +221,7 @@ The tables below cover **398 variables and compatibility aliases**. Defaults are
 | `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`, in that order) | unset: DLSS where ready, else FSR where ready, else the title's own | What answers the title's upscaler (wins over `settings.ini`). | Changes the upscale implementation and its GPU cost, and may change internal resolution or visual output. |
 | `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33` .. `1.0` | `performance` (`0.5`) | Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: `native` 1, `ultra quality` 0.77, `quality` 0.667, `balanced` 0.58, `performance` 0.5, `ultra performance` 0.333 (any case). | Lower internal resolution can reduce pixel shading and render-target traffic, at a quality cost; not all passes follow it. |
 | `LARP_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` (or `0`, `1`, `2`) | `full` (`0`) | Streamed textures one or two levels coarser than the title asks for, at every distance — for a card whose memory fills. | Coarser texture mips can reduce VRAM pressure and streaming work at a visible detail cost. |
-| `LARP_MESH_CORNER` | `1` | off | Enables the experimental Meshemu corner path for eligible indirect mesh calls with up to 256 records, including calls with a GPU count buffer. | Can reduce conversion dispatches on eligible paths; depends on the proxy and command sequence. No universal FPS prediction. |
+| `LARP_MESH_CORNER` | `1` | off | Enables the experimental Meshemu corner path for eligible indirect mesh calls, including calls with a GPU count buffer. | Can reduce conversion dispatches on eligible paths; depends on the proxy and command sequence. No universal FPS prediction. |
 | `LARP_MESH_SPLIT` | `0`, `1`, or comma-separated mesh shader hashes | `fd08d25a8c755b78` | Selects the experimental index-only path for eligible direct and single-record indirect mesh draws. | Trades geometry export bandwidth for vertex recomputation. Compare compute + draw and image before enabling broadly. |
 | `LARP_MESH_PADDED` | Any present value | Unset | Forces padded geometry instead of the eligible indexed-mesh fallback paths. | Can change geometry work, scratch use and frame time. Diagnostic A/B only. |
 | `LARP_ASYNC_COMPUTE` | `0`, `1` | `0` | Enables the experimental native compute queue when set to `1`. | Experimental GPU overlap; can improve, regress or destabilize a scene. Compare same-route A/B. |
@@ -282,7 +376,7 @@ The tables below cover **398 variables and compatibility aliases**. Defaults are
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. | Adds a bounded per-frame wait for pipelines. Can trade immediate stalls for seeing fewer skipped or unready draws. |
 | `LARP_PIPELINE_HOLD` | `all`, `drawn` | `all` | With at least 200 recorded graphics keys, `drawn` prewarms those graphics pipelines and all compute pipelines. Other graphics pipelines are created on demand. An explicit `LARP_PRELOAD` or a smaller catalog uses the full warm-up. | A drawn-only warm-up can shorten the menu hold, shifting some compilation costs to the first matching draws. |
 | `LARP_MESH_SPLIT` | `0`, `1`, or comma-separated mesh shader hashes | `fd08d25a8c755b78` | Selects the experimental index-only path for eligible direct and single-record indirect mesh draws. The default hash is attempted only when the pixel shader is eligible, split translation succeeds and the draw reaches this fallback. `0` disables the path; `1` selects all eligible families. Compute writes indices and the vertex shader evaluates geometry from the title resources. | Trades geometry export bandwidth for vertex recomputation. Compare compute + draw and image before enabling broadly. |
-| `LARP_MESH_CORNER` | `1` | off | Enables the experimental Meshemu corner path for eligible indirect mesh calls with up to 256 records, including calls with a GPU count buffer. Requires the compatible cicicitroen/pascal-gtx10 D3D12 proxy and its meshemu directory beside the executable. Non-converted, rejected, or ineligible draws use LARP Pascal mesh emulation. | Can reduce conversion dispatches on eligible paths; depends on the proxy and command sequence. No universal FPS prediction. |
+| `LARP_MESH_CORNER` | `1` | off | Enables the experimental Meshemu corner path for eligible indirect mesh calls, including calls with a GPU count buffer. The built-in conversion batches hold up to 512 records; direct preparation supports up to 4,096 when eligible. Requires the matching app-local D3D12 proxy and its meshemu directory. Non-converted, rejected, or ineligible draws use LARP Pascal mesh emulation. | Can reduce conversion dispatches on eligible paths; depends on the proxy and command sequence. No universal FPS prediction. |
 | `LARP_ASYNC_COMPUTE` | `0`, `1` | `0` | Enables the experimental native compute queue when set to `1`. Leave it off on Pascal if it causes rendering corruption. | Experimental GPU overlap; can improve, regress or destabilize a scene. Compare same-route A/B. |
 | `LARP_DOF` | `0`, `1` | `1` | `0` skips the known in-place depth-of-field composite. Other passes keep their normal behavior. | Changes the visible scene or game behavior; not a comparable FPS optimization by itself. |
 | `LARP_HELIXSR_DLSS_PATH` | path | unset | Points to an installed HelixSR runtime for HLX DLSS. | Frame-generation/backend choice changes GPU work and presentation; generated frames are not new title frames. |
@@ -613,6 +707,48 @@ The tables below cover **398 variables and compatibility aliases**. Defaults are
 </details>
 
 <details>
+<summary>Public Pascal renderer and proxy (34)</summary>
+
+| Variable | Values | Default | What it does | Performance impact |
+|---|---|---|---|---|
+| `LARP_BOUNDED_REFILL` | 0, off to disable | On | Coordinates upload heap growth and retries. | Can reduce competing refills and memory-pressure stalls. |
+| `LARP_CARD_CSV` | Directory path | Unset | Writes GPU timing CSVs when card timings are enabled. | Diagnostic only; keep off for acceptance. |
+| `LARP_COLD_SKIP` | 0, off to disable | On | Skips known-clean 2 MiB ranges on eligible shadow refreshes. | Reduces CPU scan work on clean large ranges. |
+| `LARP_CORNER_DEPTH_PREPASS` | 1 or comma-separated pixel hashes | Off | Enables a depth prepass for allowlisted, compatible Corner pipelines. | Adds a pass; may cut pixel work where overdraw is high. |
+| `LARP_CORNER_PIXEL` | 1 | Off | Enables selected compiler optimizations on two Corner pixel shaders. | Can reduce repeated shader work; no isolated result. |
+| `LARP_CULL_FIRST` | 0, off to disable | On | Protects recognized culling chains and allows a bounded proxy retry. | Can stall while a pipeline builds; protects geometry and culling correctness. |
+| `LARP_DISPLAY_SIZE` | host or WxH | Unset | Overrides the reported display size. | May alter output workload; match actual resolution in tests. |
+| `LARP_DSTORAGE_SIDE_BY_SIDE` | 0 to disable | On when eligible | Allows parallel reads for eligible DirectStorage files. | Can change streaming throughput and hitching. |
+| `LARP_DYNAMIC_CHUNK` | Slots; 0 disables | 0 | Reserves dynamic descriptor slots in chunks per recording thread. | Trades unused slots for fewer heap locks. |
+| `LARP_FAST_ADDRESS` | 1 | Off | Enables selected shader address and binding optimizations. | Can reduce shader address work; shader-dependent. |
+| `LARP_GPU_DETILE` | 1 | Off | Enables eligible GPU-side detiling. | Moves work to the GPU; compare transfer and queue time. |
+| `LARP_NATIVE_COMPUTE` | 1 | Off | Opts selected heavy compute shaders into targeted compiler optimizations. | Measure the affected dispatches; no general gain established. |
+| `LARP_NOMESH085_LIGHT` | 1 | Off | Builds ambient lighting with the NoMesh 0.8.5 preset. | Changes appearance and shader work; compare matching output. |
+| `LARP_PASCAL_CONTACT` | 1 | Off | Builds the Pascal contact variant of the ambient shader. | Changes lighting work; no isolated result. |
+| `LARP_PROFILE_HYBRID` | Path to mesh/pixel hash pairs | Unset | Relabels matching GPU timing rows as Hybrid. | Diagnostic classification; does not select the render path. |
+| `LARP_PROFILE_TUNED` | 1 | Off | Enables guarded reuse and hoisting on selected shader hashes. | May remove repeated shader work; no universal speedup. |
+| `LARP_SUBMIT_AHEAD` | 1, true, on | Off | Offloads ordered title submissions when late submission is available. | Can overlap CPU preparation and GPU work; timing mode can disable it. |
+| `LARP_TILE_HEAPS` | 0 to disable | On | Uses separate tiled card heaps where applicable. | Affects allocation and residency behavior; monitor VRAM pressure. |
+| `LARP_VISIBILITY_BUFFER` | 1 | Off | Enables the visibility buffer integration with the proxy. | Trades additional passes and scratch memory for potential material reuse. |
+| `LARP_WAVE_ROUTES` | 1 | Off | Enables wave-based routing for the supported mesh paths. | Depends on shader and device prerequisites. |
+| `LARP_VISIBILITY_ADAPTIVE` | 0 to disable | On in proxy | Enables the proxy adaptive path eligibility and routing rules. | Changes path selection; maintain matched image settings. |
+| `LARP_ROUTE_COST` | 0 to disable | On when Adaptive is on | Lets the proxy sample GPU times and select among eligible routes. | Switching off changes both route rules and timing overhead. |
+| `LARP_PRECORNER` | 0 to disable | On in proxy | Allows compatible preconverted geometry pipeline creation. | Can move work to compact indices and a vertex shader. |
+| `LARP_PRECORNER_INDIRECT` | 0, 1, 2, 3 | 1 | Controls the indirect PreCorner path; modes 2 and 3 allow different classes of uncounted singletons. | Changes route coverage; potential gain depends on workload. |
+| `LARP_VISIBILITY_MIN_INDICES` | Minimum indices | 65536 | Sets the workload floor for the proxy visibility/material path. | Lower values can add pass and clear overhead for small draws. |
+| `LARP_SCENE_VISIBILITY` | 1 | Off | Allows compatible scene packets to share visibility preparation. | Can reduce repeated setup when the packets are compatible. |
+| `LARP_CUTOUT_BATCH` | 0 to disable | On in proxy | Enables eligible cutout preconversion with matching assets and states. | Can reduce repeated geometry work; compare alpha edges. |
+| `LARP_VISIBILITY_WORLD` | 0 to disable | On in proxy | Allows compatible world shader pairs to use visibility routing. | Changes compute, raster and material workload. |
+| `LARP_VISIBILITY_WORLD_INDIRECT_SAMPLES` | Minimum sample count | Maximum u32 | Sets the sample gate for world visibility with unknown indirect workload. | Lower values can expose more indirect draws to extra passes. |
+| `LARP_COMPUTE_MATERIAL` | Minimum static texture operations; 0 disables | 0 | Enables the experimental compute material path above a threshold. | Trades raster material work for GPU compute and memory traffic. |
+| `LARP_MESHLET_FILTER` | 1–64; unset disables | Off | Sets the meshlet-filter threshold for the supported 32-lane path. | Adds filtering work; may reduce later geometry and raster work. |
+| `LARP_MATERIAL_MIN_SLOTS` | Slot count; 0 disables unfiltered path | 16 | Sets the minimum for unfiltered material tile dispatches. | Avoids setup cost for small batches. |
+| `LARP_WORLD_COMPACT` | 0 to disable | On in proxy | Initializes world binning and supporting compaction paths. | Uses extra scratch and setup; can reduce downstream material work. |
+| `LARP_GPU_PHASES` | 1 | Off unless gpuprof.txt is present | Enables full proxy GPU timing in addition to selective routing samples. | Can perturb frame time; keep off for acceptance. |
+
+</details>
+
+<details>
 <summary>Darner compatibility aliases (13)</summary>
 
 | Variable | Values | Default | What it does | Performance impact |
@@ -639,36 +775,14 @@ Maintain this section with `python3 tools/docs/render_environment.py`; use `--ch
 
 <!-- END GENERATED ENVIRONMENT TABLES -->
 
-## Documentation Hub
+## Further reading
 
-| Guide | Coverage |
-|---|---|
-| [Pascal build status](docs/pascal/build-status.md) and [frame-budget plan](docs/pascal/frame-budget-plan.md) | Fork-specific changes, measurements, limitations and remaining work. |
-| [Architecture](docs/architecture.md) and [contributing](CONTRIBUTING.md) | Workspace layout, subsystem responsibilities and checks. |
-| [Setup and quick start](docs/setup-and-quickstart.md) and [Windows launchers](docs/launchers/README.md) | Runtime layout, profiles and setup. |
-| [Settings](docs/recommended-settings.md), [controls](docs/controls-and-input.md) and [environment variables](docs/environment-variables.md) | Configuration and input reference. |
-| [Troubleshooting](docs/troubleshooting-and-crashes.md), [FAQ](docs/faq.md) and [security](SECURITY.md) | Common failures, log collection and private security reporting. |
-| [LarpCity release guide](docs/releases.md) and [upstream releases](https://github.com/larpcity/larp/releases) | Package formats and release channels for upstream LarpCity. |
+- [Performance audit](docs/pascal/performance-audit.md): historical measurements, code findings and hypotheses.
+- [50 ms test plan](docs/pascal/frame-budget-plan.md): 720p route target and diagnostics.
+- [Pascal build status](docs/pascal/build-status.md): scope and historical replay.
 
-## Upstream LarpCity
+## Credits and license
 
-The upstream project maintains the main [LarpCity repository](https://github.com/larpcity/larp), [support discussions](https://github.com/larpcity/larp/discussions) and [original CNF source snapshot](https://github.com/larpcity/larp/tree/stock-original). This fork inherits the compatibility layer and its documentation; the measurements above describe the Pascal work here.
+Based on [LarpCity](https://github.com/larpcity/larp) with work from [Meshemu / pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10), [NoMesh 0.8.5](https://github.com/cgz12345/larp-nomesh-patch/tree/2a724bba509957cdc76980daaeb6b5ef175f8706) and [Vodka 0.7.0](https://github.com/skuza-oss/vodka/tree/ad61e45734ef790fe2de3f16e425eb566e48fc2d). The preset adapts selected techniques to this fork. It does not run the Vodka executable.
 
-## Credits, Contributors & License
-
-### Upstream Foundations
-- **[LarpCity](https://github.com/larpcity/larp)** and its contributors maintain the compatibility layer on which this fork is based.
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
-- **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`); the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
-- **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **XCL** by ivall and contributors (`GPL-2.0-only`) as behavioral reference; the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
-
-### Community Contributors & Maintainers
-Upstream contributors to LarpCity:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`, repository unavailable (HTTP 404)).
-- **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
-- **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
-- **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
-
-Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
+[Project license](LICENSE) · [Proxy license](tools/pascal-corner/proxy/LICENSE) · [Third-party notices](tools/pascal-corner/proxy/THIRD_PARTY_NOTICES.md) · [Upstream credits](README.upstream.md#credits-contributors--license)

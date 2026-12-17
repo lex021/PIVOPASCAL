@@ -97,6 +97,7 @@
 
 use crate::host::HostList;
 use std::borrow::Cow;
+pub(crate) mod export;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -195,6 +196,7 @@ struct Stamps {
 
 /// A place in a list where its work became another kind.
 struct Mark {
+    calls: export::Calls,
     scope: Option<&'static str>,
     name: Cow<'static, str>,
 }
@@ -335,7 +337,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { calls: Default::default(), scope, name });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -821,6 +823,7 @@ struct Sum {
 /// always cover the same completed lists.
 #[derive(Default)]
 struct QueueSums {
+    detail: export::Detail,
     marks: std::collections::HashMap<String, Sum>,
     phases: std::collections::HashMap<&'static str, Sum>,
 }
@@ -857,6 +860,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let entry = guard.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        entry.detail.record(mark, ticks);
         let s = match entry.marks.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => entry.marks.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -1005,6 +1009,9 @@ pub(crate) fn report() {
     if !times() {
         return;
     }
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
+    let window = WINDOW.fetch_add(1, Ordering::Relaxed);
+    let missed = FULL.swap(0, Ordering::Relaxed);
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
@@ -1020,13 +1027,14 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
+        let Some(QueueSums { marks: sums, phases: phase_sums, detail }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        export::send(detail, window, frames as u64, hz, queue, missed, gaps.all);
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         phases_all.extend(
@@ -1120,7 +1128,7 @@ pub(crate) fn report() {
         queues[0].1,
         queues[1].0,
         queues[1].1,
-        FULL.swap(0, Ordering::Relaxed) as f64 / frames,
+        missed as f64 / frames,
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
@@ -1416,11 +1424,11 @@ mod phase_tests {
         const P21: &str = "phase 21: paraboloid shadows";
         const P35: &str = "phase 35: gbuffer";
         let marks = vec![
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
-            Mark { scope: None, name: Cow::Borrowed("barriers") },
-            Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
-            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { calls: Default::default(), scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { calls: Default::default(), scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+            Mark { calls: Default::default(), scope: None, name: Cow::Borrowed("barriers") },
+            Mark { calls: Default::default(), scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+            Mark { calls: Default::default(), scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
         ];
         let t = [100u64, 140, 210, 230, 530, 590];
         let mut sums = HashMap::new();
@@ -1451,8 +1459,8 @@ mod phase_tests {
         assert_ne!(a.as_ptr(), b.as_ptr(), "the test needs distinct allocations");
 
         let marks = vec![
-            Mark { scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b") },
-            Mark { scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d") },
+            Mark { calls: Default::default(), scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { calls: Default::default(), scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d") },
         ];
         let t = [100u64, 140, 210];
         let mut sums = HashMap::new();
@@ -1481,10 +1489,10 @@ mod phase_tests {
         let writer_step = Arc::clone(&step);
         let writer = std::thread::spawn(move || {
             let marks = [
-                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
-                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
-                Mark { scope: None, name: Cow::Borrowed("barriers") },
-                Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+                Mark { calls: Default::default(), scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+                Mark { calls: Default::default(), scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+                Mark { calls: Default::default(), scope: None, name: Cow::Borrowed("barriers") },
+                Mark { calls: Default::default(), scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
             ];
             let t = [100u64, 140, 210, 230, 530];
             for i in 0..ITERS {

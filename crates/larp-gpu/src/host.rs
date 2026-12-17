@@ -1335,8 +1335,18 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    let low_commit = system_commit().is_some_and(|(used, limit)| limit.saturating_sub(used) < (6 << 30));
+    let low_card = crate::cardmem::room().1.is_some_and(|room| room < (256 << 20));
+    crate::heaps::trim_idle(low_card, low_commit, now);
+    if low_card {
+        crate::texheap::trim_empty();
+    }
+    if low_commit {
+        crate::descriptor::trim_empty_entries();
+        crate::ownedslab::trim_idle();
+    }
+    crate::shadow::trim_uploads(finished, now, low_commit);
+    crate::heapfeed::trim_uploads(finished, now, low_commit);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -9161,6 +9171,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        crate::mips::prepare_burst(&ops);
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -9168,12 +9179,14 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(seen: &mut Vec<Seen>, index: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            index.insert(key, seen.len());
             seen.push(Seen {
                 hosted: hosted.clone(),
                 texture,
@@ -9193,8 +9206,10 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut index = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -9205,12 +9220,13 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else {
+                            let Some(i) = find(&mut seen, &mut index, into) else {
                                 continue;
                             };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9226,14 +9242,38 @@ impl Host {
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                             }
                         }
+                        Op::GpuUpload { into, prepared, subresource } => {
+                            let Some(i) = find(&mut seen, &mut index, into) else { continue };
+                            buffers.push(prepared.raw.clone());
+                            gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                            if !barriers.is_empty() {
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
+                            }
+                            crate::detile_gpu::record(&list, prepared);
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&seen[i].texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(&prepared.output),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            list.ResourceBarrier(&[transition(&prepared.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                        }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut index, from), find(&mut seen, &mut index, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9250,7 +9290,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut index, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -9261,6 +9301,7 @@ impl Host {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                                barriers.clear();
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9291,6 +9332,7 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
+        if !gpu_holds.is_empty() { retire(gpu_holds); }
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
@@ -13826,7 +13868,28 @@ impl HostList {
     }
 
     pub(crate) fn keep(&self, object: &impl Interface) {
+        Self::keep_locked(&mut self.deferred(), object);
+    }
+
+    // NoMesh 0.8.5 batch-lock principle applied to our per-list retention table.
+    pub(crate) fn keep_pair(&self, a: &impl Interface, b: &impl Interface) {
         let mut deferred = self.deferred();
+        Self::keep_locked(&mut deferred, a);
+        Self::keep_locked(&mut deferred, b);
+    }
+
+    pub(crate) fn keep_mesh_inputs<const N: usize>(
+        &self, inputs: &[Option<(u64, ID3D12Resource)>; N], count: Option<&ID3D12Resource>,
+    ) {
+        if count.is_none() && inputs.iter().all(Option::is_none) { return; }
+        let mut deferred = self.deferred();
+        for (_, buffer) in inputs.iter().flatten() {
+            Self::keep_locked(&mut deferred, buffer);
+        }
+        if let Some(buffer) = count { Self::keep_locked(&mut deferred, buffer); }
+    }
+
+    fn keep_locked(deferred: &mut Deferred, object: &impl Interface) {
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
@@ -15716,6 +15779,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            crate::submitahead::line(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

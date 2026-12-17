@@ -58,6 +58,7 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
@@ -201,6 +202,14 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
     Some([heaps, taken])
+}
+
+pub(crate) fn trim_empty() {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+    let bytes = unsafe { larp_d3d12ma_trim_empty(allocator.0) };
+    if bytes != 0 {
+        tracing::info!(released_mb = bytes >> 20, "texture allocator: reclaimed empty card-memory blocks");
+    }
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the

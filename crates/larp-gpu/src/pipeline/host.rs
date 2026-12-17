@@ -558,6 +558,7 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) mesh_fallback: Option<MeshFallback>,
+    pub(crate) visibility: Option<ID3D12PipelineState>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -759,9 +760,11 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // The Meshemu proxy advertises mesh support. Keep the original mesh PSO
+        // so indirect draws reach the direct Corner conversion, including pixel stores.
         if let Some(mesh) = mesh
             && !proxy_mesh
-            && (!host()?.mesh_shaders() || crate::meshemu::enabled())
+            && !host()?.mesh_shaders()
         {
             return Self::compute_mesh(mesh, find("pixel"), g?, quad);
         }
@@ -1003,6 +1006,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                visibility: None,
                 mesh_fallback: None,
                 pso,
                 root,
@@ -1046,7 +1050,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name, false) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1056,11 +1060,23 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let visibility = if !quad && let Some(ms) = mesh && let Some(ps) = find("pixel")
+                && visibility_depth(g, &ms.hash, &ps.hash)
+                && crate::meshemu::corner(&pso) != 0
+            {
+                let key = format!("{state} visibility-depth-v1");
+                let key = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &key);
+                let pass = mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, false, &key, true)
+                    .ok().filter(|v| crate::meshemu::corner(v) == crate::meshemu::corner(&pso));
+                tracing::info!(mesh = %ms.hash, pixel = %ps.hash, ready = pass.is_some(), "Corner visibility depth");
+                pass
+            } else { None };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                visibility,
                 mesh_fallback: None,
                 pso,
                 root,
@@ -1243,6 +1259,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            visibility: None,
             mesh_fallback: None,
             pso,
             root,
@@ -1445,6 +1462,39 @@ fn graphics_depth_bounds_pipeline(
     }
 }
 
+// Preserve the last winner at equal depth. Never replay strict comparisons,
+// stencil, blended targets or depth-only shadows.
+fn visibility_depth(g: &GraphicsState, mesh: &str, pixel: &str) -> bool {
+    static ENABLE: OnceLock<Option<String>> = OnceLock::new();
+    let Some(selection) = ENABLE.get_or_init(|| std::env::var("LARP_CORNER_DEPTH_PREPASS").ok()) else {
+        return false;
+    };
+    visibility_eligible(g, mesh, pixel, selection)
+}
+
+fn visibility_eligible(g: &GraphicsState, mesh: &str, pixel: &str, selection: &str) -> bool {
+    const PAIRS: &[(&str, &str)] = &[
+        ("89a622617919c92a", "6539386abadf88c7"),
+        ("adc5c689b0552cc2", "64ea0f3428db6a24"),
+        ("ff2afa5e9a460ff0", "3084ebdc38f9b9ec"),
+        ("a6a6702e5c2a8ba9", "43fc2af1f70920f1"),
+        ("903776ba469c8bac", "47ec43235084505f"),
+        ("df4b2c7798c14c90", "d9fcb8a4425fc59b"),
+        ("fe660f2d6d57de76", "b0e293b1b8fa5a77"),
+        ("45f081396c2c59ba", "59b1ba494f18c894"),
+        ("adc5c689b0552cc2", "d3bf7d8dc468a3d7"),
+    ];
+    PAIRS.contains(&(mesh, pixel))
+        && (selection == "1" || selection.split(',').any(|p| p.trim() == pixel))
+        && g.samples.Count == 1 && g.targets.NumRenderTargets == 3
+        && g.depth.DepthEnable.as_bool() && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+        && matches!(g.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+        && !g.depth.StencilEnable.as_bool() && !g.depth_bounds
+        && !g.blend.AlphaToCoverageEnable.as_bool()
+        && g.blend.RenderTarget.iter().take(if g.blend.IndependentBlendEnable.as_bool() {3} else {1})
+            .all(|t| !t.BlendEnable.as_bool() && !t.LogicOpEnable.as_bool())
+}
+
 /// A mesh pipeline from the title's graphics state: the pipeline-state
 /// stream form (no input layout).
 ///
@@ -1461,7 +1511,12 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    depth_only: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let mut blend = host_blend(&g.blend, &g.targets);
+    if depth_only {
+        for target in &mut blend.RenderTarget { target.RenderTargetWriteMask = 0; }
+    }
     use windows::core::Interface;
     #[repr(C)]
     struct Stream<D> {
@@ -1482,7 +1537,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -1501,7 +1556,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),

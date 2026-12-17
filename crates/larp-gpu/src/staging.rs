@@ -34,6 +34,7 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+const MAX_IDLE_ARENAS: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -72,7 +73,11 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        if !self.reusable(finished) {
+            self.idle_since = None;
+            return false;
+        }
+        now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
 }
 
@@ -112,6 +117,10 @@ impl Staging {
         }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
+            if let Some(i) = best_tail(self.arenas.iter().map(|a| a.as_ref().map(|a| a.used)), piece) {
+                self.current = Some(i);
+                return Ok(self.cut_current(piece));
+            }
             let finished = crate::host::finished();
             let free = self
                 .arenas
@@ -162,13 +171,17 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        let want = match self.cut(len) {
+            Ok(piece) => return Ok(piece),
+            Err(want) => want,
+        };
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
                 *made = Some(m);
-                self.cut(len)
+                Err(want)
             }
-            None => self.cut(len),
+            None => Err(want),
         }
     }
 
@@ -203,15 +216,79 @@ impl Staging {
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
+    #[cfg(test)]
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with_pressure(finished, now, false)
+    }
+
+    pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let mut idle = 0;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            let Some(arena) = slot.as_mut() else { continue };
+            let current = Some(i) == self.current;
+            let expired = arena.usage.expired(finished, now);
+            let reusable = arena.usage.reusable(finished);
+            if release_arena(expired, current, pressure)
+                || excess_idle(reusable, current, idle)
+            {
                 released.push(slot.take().unwrap().buffer);
+                if Some(i) == self.current {
+                    self.current = None;
+                }
+            } else if reusable && !current {
+                idle += 1;
             }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
         }
         released
     }
+}
+
+fn best_tail(used: impl Iterator<Item = Option<u64>>, piece: u64) -> Option<usize> {
+    used.enumerate().filter_map(|(i, used)| {
+        let tail = ARENA.saturating_sub(used?);
+        (tail >= piece).then_some((tail, i))
+    }).min().map(|(_, i)| i)
+}
+
+#[test]
+fn upload_tail_reuse_prefers_the_smallest_available_tail() {
+    let used = [Some(ARENA), Some(ARENA - 32), None, Some(ARENA - 16)];
+    assert_eq!(best_tail(used.into_iter(), 16), Some(3));
+    assert_eq!(best_tail(used.into_iter(), 32), Some(1));
+    assert_eq!(best_tail(used.into_iter(), 48), None);
+}
+
+fn excess_idle(reusable: bool, current: bool, idle: usize) -> bool {
+    reusable && !current && idle >= MAX_IDLE_ARENAS
+}
+
+#[test]
+fn idle_cap_never_releases_current_or_inflight_arena() {
+    assert!(excess_idle(true, false, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(false, false, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(true, true, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(true, false, MAX_IDLE_ARENAS - 1));
+}
+
+fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {
+    expired && (!current || pressure)
+}
+
+#[test]
+fn upload_pressure_can_release_only_finished_idle_current_arena() {
+    assert!(!release_arena(false, true, true));
+    assert!(!release_arena(true, true, false));
+    assert!(release_arena(true, true, true));
+    assert!(release_arena(true, false, false));
+    let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: Some(0) };
+    assert!(!usage.expired(2, IDLE_MS));
+    assert_eq!(usage.idle_since, None);
+    assert!(!usage.expired(3, IDLE_MS));
+    assert!(usage.expired(3, 2 * IDLE_MS));
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of

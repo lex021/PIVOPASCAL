@@ -653,6 +653,11 @@ const SOURCE: &str = r#"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#ifdef NOMESH085
+#define ROOM_SHARE 0.45
+#else
+#define ROOM_SHARE 0.2
+#endif
 #define PX 160
 #define PY 90
 cbuffer Set : register(b0) {
@@ -730,7 +735,12 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float rate = follow;
+#ifdef NOMESH085
+    // cgz12345 NoMesh: keep the previous mean a little longer on turns.
+    if (dot(now, LUMA) < dot(was.rgb, LUMA)) rate *= 0.25;
+#endif
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
 #endif
 
@@ -745,7 +755,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
-// 8 x 8 points a group (PY = 90: the last row of groups is partly past the
+// 16 x 8 points a group (PY = 90: the last row of groups is partly past the
 // points, those threads only help load). The cells come through the group's
 // memory TILE at a time and each point sums them in the same order as one
 // thread reading the buffer would: 16-thread groups that each read all 2304
@@ -755,7 +765,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 groupshared float4 tile_at[TILE];
 groupshared float3 tile_light[TILE];
 [RootSignature(RS)]
-[numthreads(8, 8, 1)]
+[numthreads(16, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     bool inside = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
@@ -767,7 +777,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
     [loop]
     for (uint base = 0; base < CELLS; base += TILE) {
         GroupMemoryBarrierWithGroupSync();
-        for (uint k = li; k < TILE; k += 64) {
+        for (uint k = li; k < TILE; k += 128) {
             tile_at[k] = cells[CELLS + 1 + base + k];
             tile_light[k] = cells[base + k].rgb;
         }
@@ -782,10 +792,11 @@ void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
             float3 dir = d / sqrt(dd + 0.25 * r2);
             whole += w;
             toward += w * dir;
-            light += w * L;
-            red += w * L.r * dir;
-            green += w * L.g * dir;
-            blue += w * L.b * dir;
+            float3 weighted = w * L;
+            light += weighted;
+            red += weighted.r * dir;
+            green += weighted.g * dir;
+            blue += weighted.b * dir;
         }
     }
     if (!inside) return;
@@ -805,19 +816,33 @@ RWTexture3D<float3> scattered : register(u0);
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is).
 [RootSignature(RS)]
-[numthreads(8, 8, 2)]
+[numthreads(8, 8, 1)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
+    at.z *= 2;
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
-    float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    float seen_luma = dot(seen_there, LUMA);
+    float4 room = cells[CELLS];
+    float room_luma = dot(room.rgb, LUMA);
+#ifdef NOMESH085
+    if (room.a == 0.0) return;
+    seen_luma = max(seen_luma, 0.0);
+    room_luma = min(max(room_luma, 0.0), seen_luma);
+#endif
+    // Adjacent slices use the same probe, only the distance factor changes.
+    [unroll] for (uint layer = 0; layer < 2; ++layer) {
+        uint3 dst = uint3(at.xy, at.z + layer);
+        if (dst.z < d) {
+            float cap = air * lerp(room_luma, seen_luma, float(dst.z) / float(d));
+            float3 c = scattered[dst];
+            float has = dot(c, LUMA);
+            if (has > cap) scattered[dst] = c * (cap / has);
+        }
+    }
 }
 #endif
 
@@ -867,9 +892,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * lit_share();
+    found = lerp(found, cells[CELLS].rgb, ROOM_SHARE) * level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    // The usual Pascal preset blends zero history. Avoid a typed UAV read.
+    [branch] if (constant == 0.0) { reflected[at.xy] = found; return; }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -901,6 +928,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     found *= level * lit_share();
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
+    // The usual Pascal preset blends zero history. Avoid a typed UAV read.
+    [branch] if (constant == 0.0) { reflected[at.xy] = found; return; }
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
@@ -952,6 +981,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
+#ifdef PASCAL_CONTACT
+        // Four wider horizons. Reject sky, screen edges and unrelated depth layers.
+        float horizon = 0.0;
+        [unroll] for (int j = 0; j < 4; ++j) {
+            int2 axis = j < 2 ? int2(1,0) : int2(0,1);
+            int2 q = p + axis * ((j & 1) ? -1 : 1) * int(round(px * 1.65));
+            if (all(q >= 0) && all(float2(q) < size)) {
+                float3 delta = seen(q, size) - c;
+                float dist2 = dot(delta, delta);
+                float above = max(dot(delta,n) - (0.008*c.z + 0.01), 0.0);
+                horizon += above * rsqrt(dist2 + 1e-6) * saturate(1.0 - dist2 / (6.25*radius*radius));
+            }
+        }
+        open *= 1.0 - min(0.18, 0.10 * strength * horizon);
+#endif
     }
     float3 found;
     if (constant > 0.0) {
@@ -980,8 +1024,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, ROOM_SHARE) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    // Adaptive dark-scene floor from cgz12345/larp-nomesh-patch (GPL-3.0).
+#ifdef NOMESH085
+    float3 room_rgb = cells[CELLS].rgb;
+    float room_luma = dot(room_rgb, LUMA);
+    if (isnan(room_luma) || isinf(room_luma)) room_luma = 0.0;
+    float3 tint = float3(1.0, 0.96, 0.92);
+    if (room_luma > 1e-4)
+        tint = lerp(tint, clamp(room_rgb / room_luma, 0.65, 1.45), 0.35);
+    found = max(found, tint * (clamp(room_luma * 0.25, 0.01, 0.15) * open));
+#endif
     // No colour runs away on its own (`hue`).
     if (hue > 0.0) found = min(found, hue * dot(found, LUMA) + 1e-6);
     float3 was = unpack(light[p]);
@@ -1070,7 +1124,11 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let contact = if std::env::var("LARP_PASCAL_CONTACT").is_ok_and(|v| v == "1") { "#define PASCAL_CONTACT 1\n" } else { "" };
+        let preset = if std::env::var("LARP_NOMESH085_LIGHT").is_ok_and(|v| v == "1") {
+            "#define NOMESH085 1\n"
+        } else { "" };
+        let code = crate::host::compile(&format!("{preset}{contact}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1629,7 +1687,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, 10, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                     gathered_for(views, false);
                 }
@@ -1643,7 +1701,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // and gather made the same points (~1 ms on a GTX 1080).
                 if !gathered_for(views, true) {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 12, 1);
+                    run(&pass.gather, 10, 12, 1);
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -1651,4 +1709,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     true
+}
+
+#[test]
+fn pascal_contact_programs_compile() {
+    for (part, entry) in [("GATHER", s!("gather")), ("AIR", s!("clear_air")), ("RAISE", s!("raise")), ("BOUND", s!("bound_light")), ("REFLECT", s!("reflect_light"))] {
+        assert!(crate::host::compile(&format!("#define NOMESH085 1\n#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).is_ok(), "{part}");
+        assert!(crate::host::compile(&format!("#define PASCAL_CONTACT 1\n#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).is_ok(), "{part}");
+    }
 }

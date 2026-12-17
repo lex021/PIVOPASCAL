@@ -12,10 +12,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host};
 
 mod jobs;
-mod lookup;
 
-pub(crate) use jobs::{JOBS, SLOT};
-use jobs::{DISPATCH_OFFSET, HEADER, HeaderUpdate, JobQueue, Request, TABLE};
+use jobs::{Job, JobTable, range_start};
 
 /// The patch's module: the `d3d12.dll` beside the exe, by its full path
 /// (the patch loads Windows' own `d3d12.dll` too, under the same name).
@@ -154,11 +152,18 @@ pub(crate) fn report_scale_sample() {
     );
 }
 
+/// The jobs of one pass.
+pub(crate) const JOBS: u32 = 512;
+/// The bytes of its table in upload memory: the count, the indirect
+/// dispatch arguments, then two words per ordinary job.
+const TABLE: u64 = 16 + 8 * JOBS as u64;
+const COUNT_TABLE: u64 = 16 + 16 * JOBS as u64;
+/// The bytes of a converted record's place: one draw record.
+pub(crate) const SLOT: u32 = 16;
 /// The host copies one pass can read.
 const SOURCES: usize = 4;
-
-/// The conversion pass. Per job: the source (0-3), the record's word in
-/// it, the word of its place in the pass's output, the vertices a group.
+/// Two low bits select the source, the rest encode the vertex count.
+/// Counted records also hold a count-buffer index and their ordinal.
 /// A record over the most a dispatch runs is a slot the title has not
 /// filled (it leaves all ones there): it draws nothing, as the argument
 /// clamp makes it (`crate::indirect`). Mesh dispatches of the console's are
@@ -169,6 +174,7 @@ const SOURCE: &str = include_str!("meshemu/convert_batch.hlsl");
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    dispatch: ID3D12CommandSignature,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -176,9 +182,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| match make() {
+fn pass(counted: bool) -> Option<&'static Pass> {
+    static PASSES: [OnceLock<Option<Pass>>; 2] = [const { OnceLock::new() }; 2];
+    PASSES[counted as usize].get_or_init(|| match make(counted) {
         Ok(p) => Some(p),
         Err(e) => {
             tracing::warn!(error = %e, "corner draws: the conversion pass is not made; indirect mesh draws go the three-step way");
@@ -188,57 +194,6 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn make() -> windows::core::Result<Pass> {
-    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("corner"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
-            };
-            tracing::warn!("corner draws: the pass did not compile: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    let srv = |register| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, register);
-    let root = crate::host::root_signature_from_params(
-        device,
-        &[srv(0), srv(1), srv(2), srv(3), srv(4), crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
-    )?;
-    // SAFETY: the blob's own bytes.
-    unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-            ..Default::default()
-        })?;
-        Ok(Pass { root, pso })
-    }
-}
-
-/// The host copies indirect records were read from last: what a pass opens
-/// with besides the one of the execution that opens it, as the executions
-/// after it may read theirs from another one.
 fn compile_source(source: &str) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -277,12 +232,67 @@ fn compile_source(source: &str) -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
+fn make(counted: bool) -> windows::core::Result<Pass> {
+    let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+    let code = if counted { compile_source(&format!("#define COUNTED 1\n{SOURCE}"))? } else { compile_source(SOURCE)? };
+    let srv =
+        |register| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, register);
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[
+            srv(0),
+            srv(1),
+            srv(2),
+            srv(3),
+            srv(4),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            srv(5),
+        ],
+    )?;
+    // SAFETY: the blob's own bytes.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        let arguments = [D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        }];
+        let signature_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: std::mem::size_of::<[u32; 3]>() as u32,
+            NumArgumentDescs: arguments.len() as u32,
+            pArgumentDescs: arguments.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut dispatch = None;
+        device.CreateCommandSignature(
+            &signature_desc,
+            None::<&ID3D12RootSignature>,
+            &mut dispatch,
+        )?;
+        let dispatch = dispatch.ok_or_else(windows::core::Error::empty)?;
+        Ok(Pass {
+            root,
+            pso,
+            dispatch,
+        })
+    }
+}
+
 /// Cap the scratch reservation for a single conversion at 64 KiB.
 pub(crate) const DIRECT_MAX: u32 = 4096;
 const CORNER_ARGUMENTS: &str = "layer: Pascal Corner argument conversion";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Conversion {
+    CountBatch,
     Counted,
     Direct,
     PixelStores,
@@ -293,7 +303,7 @@ pub(crate) enum Conversion {
 }
 
 pub(crate) fn note(conversion: Conversion, max: u32) {
-    static TOTALS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static TOTALS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     let calls = TOTALS[conversion as usize].fetch_add(1, Ordering::Relaxed) + 1;
     if calls.is_power_of_two() {
         tracing::info!(?conversion, calls, max, "corner draws: indirect path");
@@ -359,6 +369,7 @@ pub(crate) fn direct_arguments(
     }).as_ref()?;
     let (scratch, at) = list.indirect_slot(u64::from(max) * u64::from(SLOT))?;
     crate::cardzones::own(list, CORNER_ARGUMENTS);
+    crate::cardzones::export::command(list, "corner-convert", None);
     // SAFETY: the surrounding draw holds both refreshed input buffers and
     // the list owns the scratch allocation. Indirect barriers include SRV reads.
     unsafe {
@@ -375,39 +386,43 @@ pub(crate) fn direct_arguments(
     Some((scratch, at))
 }
 
-/// The host copies indirect records were read from last: what a pass opens
-/// with besides the one of the execution that opens it, as the executions
-/// after it may read theirs from another one.
-static RECENT: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
-
-/// [`RECENT`] that live, `first` put in front of them; the others.
-fn recent(first: &std::sync::Arc<crate::shadow::Shadow>) -> [Option<std::sync::Arc<crate::shadow::Shadow>>; SOURCES - 1] {
-    let mut copies = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut live: [Option<std::sync::Arc<crate::shadow::Shadow>>; SOURCES - 1] =
-        std::array::from_fn(|_| None);
-    let mut len = 0;
-    for copy in copies.iter().filter_map(std::sync::Weak::upgrade) {
-        if copy.id() == first.id() {
-            continue;
-        }
-        if len == live.len() {
-            break;
-        }
-        live[len] = Some(copy);
-        len += 1;
-    }
-    // Keep the vector's allocation and capacity; this path runs once for
-    // every conversion batch, often over a million times per long session.
-    copies.clear();
-    copies.push(std::sync::Arc::downgrade(first));
-    copies.extend(live.iter().flatten().map(std::sync::Arc::downgrade));
-    live
+// The host copies indirect records were read from last: what a pass opens
+// with besides the one of the execution that opens it, as the executions
+// after it may read theirs from another one.
+thread_local! {
+    static RECENT: std::cell::RefCell<Vec<std::sync::Weak<crate::shadow::Shadow>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The records converted by one pass: its table in upload memory, which the
-/// CPU goes on filling while the list is recorded (the indirect dispatch
-/// launches only enough 64-thread groups for its final job count), and where
-/// the converted records are.
+/// The live [`RECENT`] sources, `first` put in front of the list. The fixed
+/// return array avoids a heap allocation for every conversion pass.
+fn recent(
+    first: &std::sync::Arc<crate::shadow::Shadow>,
+) -> [Option<(u64, ID3D12Resource)>; SOURCES - 1] {
+    RECENT.with_borrow_mut(|copies| {
+        let mut live = std::array::from_fn(|_| None);
+        let mut next = 0;
+        let first_id = first.id();
+        copies.retain(|weak| {
+            let Some(copy) = weak.upgrade() else {
+                return false;
+            };
+            if copy.id() == first_id || next == live.len() {
+                return false;
+            }
+            live[next] = Some((copy.id(), copy.buffer.clone()));
+            next += 1;
+            true
+        });
+        copies.insert(0, std::sync::Arc::downgrade(first));
+        copies.truncate(SOURCES);
+        live
+    })
+}
+
+/// The records converted by one pass: its upload table, filled while the
+/// list is recorded, and where the converted records are written. The
+/// indirect dispatch dimensions track the number of unique jobs in the table.
 pub(crate) struct Batch {
     /// The table (CPU address, [`TABLE`] bytes, alive until the list's
     /// reset).
@@ -419,8 +434,10 @@ pub(crate) struct Batch {
     epoch: u64,
     /// The host copies the pass reads, by number (0: none).
     sources: [u64; SOURCES],
-    /// Validated jobs and their output slots; independent of upload memory.
-    jobs: JobQueue,
+    counter: Option<usize>,
+    /// Jobs and their lookup table are inline: no per-pass heap allocations.
+    jobs: JobTable,
+    last_counted: Option<([u32; 6], u64)>,
 }
 
 // SAFETY: the table is the list's own upload memory; D3D12 objects are
@@ -437,10 +454,17 @@ impl Batch {
     /// and of the recent ones. Replaces the list's compute root signature
     /// and pipeline (the caller binds its own after). `None` without the
     /// pass, or without room.
-    pub(crate) fn open(list: &HostList, first: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Batch> {
-        let p = pass()?;
-        let (jobs_buffer, jobs_offset, jobs_gpu, jobs) = list.scratch_view(TABLE)?;
-        let (scratch, base) = list.indirect_slot(u64::from(JOBS) * u64::from(SLOT))?;
+    pub(crate) fn open(
+        list: &HostList,
+        first: &std::sync::Arc<crate::shadow::Shadow>,
+        counter: Option<&ID3D12Resource>,
+    ) -> Option<Batch> {
+        let p = pass(counter.is_some())?;
+        let bytes = if counter.is_some() { COUNT_TABLE } else { TABLE };
+        let (jobs_resource, jobs_offset, jobs_gpu, jobs) = list.scratch_view(bytes)?;
+        let (scratch, raw) = list.indirect_slot(u64::from(JOBS) * u64::from(SLOT) + 16)?;
+        // Other indirect signatures can leave the cursor on a 4-byte boundary.
+        let base = raw.next_multiple_of(16);
         let gpu = |b: &ID3D12Resource| {
             // SAFETY: a live buffer.
             Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -449,36 +473,38 @@ impl Batch {
         let mut ids = [0u64; SOURCES];
         let mut sources = [gpu(&first.buffer)?; SOURCES];
         ids[0] = first.id();
-        for (i, copy) in recent(first).into_iter().enumerate() {
-            if let Some(copy) = copy {
-                let id = copy.id();
-                let buffer = &copy.buffer;
-                if let Some(at) = gpu(buffer) {
-                    // Read only if a job names it; kept alive for the list.
-                    list.keep(buffer);
-                    (ids[i + 1], sources[i + 1]) = (id, at);
-                }
+        let inputs = recent(first);
+        list.keep_mesh_inputs(&inputs, counter);
+        for (i, entry) in inputs.into_iter().enumerate() {
+            if let Some((id, buffer)) = entry
+                && let Some(at) = gpu(&buffer)
+            {
+                // Read only if a job names it; kept alive for the list.
+                (ids[i + 1], sources[i + 1]) = (id, at);
             }
         }
-        // The table header is also a D3D12_DISPATCH_ARGUMENTS record. The
-        // command list is submitted only after the CPU has filled the batch;
-        // `publish` updates the dispatch dimensions with that final
-        // count before the GPU reads this upload allocation.
-        // SAFETY: the list's own upload memory, written before it runs.
+        // SAFETY: the list's own upload memory, written before it runs. The
+        // remaining header words are a DispatchIndirect record, initialized
+        // to one group for the empty-batch case.
         unsafe {
             let header = jobs.cast::<u32>();
-            for (i, word) in HEADER.into_iter().enumerate() {
-                header.add(i).write_volatile(word);
-            }
+            header.write_volatile(0);
+            header.add(1).write_volatile(1);
+            header.add(2).write_volatile(1);
+            header.add(3).write_volatile(1);
         }
         let out = gpu(&scratch)? + base;
-        let dispatch = crate::draw::host_signature(2, 12)?;
+        let count_gpu = if let Some(buffer) = counter {
+            gpu(buffer)?
+        } else { sources[0] };
         // SAFETY: an open list; our root signature and pipeline; live
         // buffers. The sources are read in the common state, ordered after
         // their writers by the title's barrier to execute-indirect (widened
         // to compute reads, `crate::barriers`); the place is the list's
         // indirect scratch, which no earlier execution of the list fetches
         // (`HostList::indirect_slot`).
+        crate::cardzones::own(list, CORNER_ARGUMENTS);
+        crate::cardzones::export::command(list, "corner-convert", Some(1));
         unsafe {
             let l = &list.list;
             l.SetComputeRootSignature(&p.root);
@@ -488,9 +514,11 @@ impl Batch {
             }
             l.SetComputeRootShaderResourceView(4, jobs_gpu);
             l.SetComputeRootUnorderedAccessView(5, out);
-            // The one indirect dispatch reads its group count from the
-            // batch header. Most passes contain far fewer than 256 jobs.
-            l.ExecuteIndirect(&dispatch, 1, &*jobs_buffer, jobs_offset + DISPATCH_OFFSET, None, 0);
+            l.SetComputeRootShaderResourceView(6, count_gpu);
+            // The CPU fills the dispatch dimensions in the upload header as
+            // jobs are added. ExecuteIndirect reads them only when the list
+            // runs, so workgroups scale with actual jobs instead of JOBS.
+            l.ExecuteIndirect(&p.dispatch, 1, &*jobs_resource, jobs_offset + 4, None, 0);
         }
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -504,47 +532,188 @@ impl Batch {
             );
         }
         Some(Batch {
-            table: jobs as usize, scratch, base, refresh: list.refresh_key(),
-            epoch: list.indirect_epoch(), sources: ids, jobs: JobQueue::new(),
+            table: jobs as usize,
+            scratch,
+            base,
+            refresh: list.refresh_key(),
+            epoch: list.indirect_epoch(),
+            sources: ids,
+            counter: counter.map(|c| c.as_raw() as usize),
+            jobs: JobTable::new(),
+            last_counted: None,
         })
     }
 
-    /// Return the scratch offset of the converted draw range. The CPU
-    /// planner validates the request and preserves title command order.
-    pub(crate) fn place_range(&mut self, id: u64, offset: u64, stride: u32, count: u32, vertices: u32) -> Option<u64> {
+    /// Where, in [`Batch::scratch`], the draw record of the mesh record at
+    /// `offset` of the host copy `id` is once the pass has run, drawn as
+    /// `vertices` vertices an instance and an instance a group: a job is
+    /// added if there is none. `None` if the pass cannot read that copy or
+    /// has no room left.
+    fn place(&mut self, id: u64, offset: u64, vertices: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let table = self.table;
-        let placement = self.jobs.place(
-            Request { source, byte_offset: offset, byte_stride: stride, count, vertices },
-            |slot, words| Self::write_job(table, slot, words),
-        )?;
-        if let Some(header) = placement.header {
-            self.publish(header);
+        let word = u32::try_from(offset / 4)
+            .ok()
+            .filter(|_| offset.is_multiple_of(4))?;
+        word.checked_add(2)?.checked_mul(4)?;
+        let key = Job::new(source, word, vertices);
+        if self.jobs.len != 0 && self.jobs.known[self.jobs.len - 1] == key {
+            return Some(self.base + (self.jobs.len - 1) as u64 * u64::from(SLOT));
         }
-        Some(self.base + placement.first_slot as u64 * u64::from(SLOT))
+        let (slot, existing) = self.jobs.probe(key);
+        if let Some(i) = existing {
+            return Some(self.base + i as u64 * u64::from(SLOT));
+        }
+        let start = self.jobs.len;
+        if start == JOBS as usize { return None; }
+        self.append(key, slot);
+        self.publish(start);
+        Some(self.base + start as u64 * u64::from(SLOT))
+    }
+    /// A counted range cannot share a job with a different GPU count or ordinal.
+    /// Keep it contiguous and respect the original count at conversion and draw.
+    pub(crate) fn place_range(
+        &mut self,
+        id: u64,
+        offset: u64,
+        stride: u32,
+        records: u32,
+        vertices: u32,
+        counter: Option<(&ID3D12Resource, u64)>,
+    ) -> Option<u64> {
+        if vertices > (u32::MAX >> 2) || self.counter != counter.map(|(b, _)| b.as_raw() as usize) {
+            return None;
+        }
+        if let Some((_, count_at)) = counter {
+            let source = self.sources.iter().position(|&s| s == id)? as u32;
+            let [first, step, count_word, _, _, _] = direct_words(offset, Some(count_at), stride, records, vertices)?;
+            // The batch identity includes the count resource. valid() guards
+            // against intervening writes and changes of command list.
+            let key = [source, first, step, count_word, records, vertices];
+            if let Some((previous, at)) = self.last_counted
+                && previous == key
+            {
+                return Some(at);
+            }
+            let start = self.jobs.len;
+            if records as usize > JOBS as usize - start { return None; }
+            let table = self.table as *mut u32;
+            for i in 0..records {
+                // SAFETY: four words per entry in COUNT_TABLE, bounded above.
+                unsafe {
+                    table.add(4 + 4 * (start + i as usize)).cast::<[u32; 4]>()
+                        .write_volatile([vertices << 2 | source, first + i * step, count_word, i]);
+                }
+            }
+            self.last_counted = Some((key, self.base + start as u64 * u64::from(SLOT)));
+            self.jobs.len += records as usize;
+            self.publish(start);
+            return Some(self.base + start as u64 * u64::from(SLOT));
+        }
+        if records == 1 {
+            return self.place(id, offset, vertices);
+        }
+        if records == 0 || stride < 12 || !stride.is_multiple_of(4) || !offset.is_multiple_of(4) {
+            return None;
+        }
+        let source = self.sources.iter().position(|&s| s == id)? as u32;
+        let first = u32::try_from(offset / 4).ok()?;
+        let stride = stride / 4;
+        first.checked_add((records - 1).checked_mul(stride)?)?.checked_add(2)?.checked_mul(4)?;
+        let key = |i| Job::new(source, first + i * stride, vertices);
+
+        let before = self.jobs.len;
+        let (slot, prior) = self.jobs.probe(key(0));
+        let start = range_start(&self.jobs.known[..before], prior, records as usize, key)?;
+        let end = start + records as usize;
+        if end > before {
+            // Keep the draw contiguous even when only a prefix was cached.
+            // Repeated keys point at the newest equivalent output slot.
+            for i in before..end {
+                let job = key((i - start) as u32);
+                let slot = if i == start { slot } else { self.jobs.probe(job).0 };
+                self.append(job, slot);
+            }
+            self.publish(before);
+        }
+        Some(self.base + start as u64 * u64::from(SLOT))
     }
 
-    fn write_job(table: usize, slot: usize, words: [u32; 4]) {
-        debug_assert!(slot < JOBS as usize);
-        // SAFETY: the planner only emits existing slots within the upload
-        // table owned by the command list. Publish the count after the words.
+    fn append(&mut self, key: Job, slot: usize) {
+        let i = self.jobs.append(key, slot);
+        let table = self.table as *mut u32;
+        // SAFETY: the caller checked the job is inside the table.
         unsafe {
-            let job = (table as *mut u32).add(HEADER.len() + words.len() * slot);
-            for (i, word) in words.into_iter().enumerate() {
-                job.add(i).write_volatile(word);
+            table.add(4 + 2 * i).cast::<[u32; 2]>()
+                .write_volatile([key.packed, key.word]);
+        }
+    }
+
+    fn publish(&self, before: usize) {
+        let table = self.table as *mut u32;
+        // SAFETY: both words are in the batch upload header, read only once
+        // the command list executes. Publish a contiguous run only once.
+        unsafe {
+            table.write_volatile(self.jobs.len as u32);
+            let groups = self.jobs.len.div_ceil(64);
+            if groups != before.div_ceil(64).max(1) {
+                table.add(1).write_volatile(groups as u32);
             }
         }
     }
 
-    fn publish(&self, HeaderUpdate { count, groups }: HeaderUpdate) {
-        // SAFETY: this command list owns the upload table until reset; the
-        // list is only submitted after recording has filled it.
-        unsafe {
-            let header = self.table as *mut u32;
-            header.write_volatile(count);
-            if let Some(groups) = groups {
-                header.add(1).write_volatile(groups);
-            }
-        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DIRECT_MAX, JOBS, SLOT, TABLE, direct_words};
+
+    #[test]
+    fn counted_ranges_keep_their_word_stride_and_reject_invalid_addresses() {
+        assert_eq!(direct_words(20, Some(12), 16, 3, 42), Some([5, 4, 3, 3, 42, 1]));
+        assert_eq!(direct_words(0, None, 12, 1, 42), Some([0, 3, 0, 1, 42, 0]));
+        assert!(direct_words(0, None, 12, DIRECT_MAX, 42).is_some());
+        assert!(direct_words(0, None, 12, DIRECT_MAX + 1, 42).is_none());
+        assert!(direct_words(0, None, 12, 0, 42).is_none());
+        assert!(direct_words(0, Some(2), 12, 1, 42).is_none());
+        assert!(direct_words(0, None, 8, 1, 42).is_none());
+        assert!(direct_words(u64::from(u32::MAX) * 4, None, 12, 2, 42).is_none());
+    }
+
+    #[test]
+    fn overlapping_ranges_keep_output_order_and_capacity() {
+        let job = |word| super::Job::new(2, word, 384);
+        let known = [job(0), job(3), job(6)];
+        assert_eq!(super::range_start(&known, Some(1), 2, |i| job(3 + 3*i)), Some(1));
+        assert_eq!(super::range_start(&known, Some(1), 4, |i| job(3 + 3*i)), Some(1));
+        assert_eq!(super::range_start(&known, Some(1), 2, |i| job(3 + 9*i)), Some(3));
+        assert_eq!(super::range_start(&known, None, JOBS as usize, job), None);
+    }
+
+    #[test]
+    fn compile_corner_kernels() {
+        assert!(super::compile_source(super::SOURCE).is_ok());
+        assert!(super::compile_source(&format!("#define COUNTED 1\n{}", super::SOURCE)).is_ok());
+        assert!(super::compile_source(super::DIRECT_SOURCE).is_ok());
+    }
+
+    #[test]
+    fn a_pass_covers_its_table() {
+        assert_eq!(JOBS % 64, 0);
+        assert_eq!(TABLE, 16 + 8 * u64::from(JOBS));
+        assert_eq!(super::COUNT_TABLE, 16 + 16 * u64::from(JOBS));
+        assert!(super::SOURCES <= 4);
+        assert_eq!(SLOT, 16);
+    }
+}
+
+/// The proxy holds its own reference to the heap on success.
+pub(crate) fn register_visibility(heap: *mut std::ffi::c_void, index: u32) -> bool {
+    let Some(address) = export(c"MeshemuVisibility") else { return false; };
+    // SAFETY: private v1 export of the local proxy. Caller supplies a live
+    // ID3D12DescriptorHeap and a permanently reserved descriptor.
+    unsafe {
+        let register: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> u32 =
+            std::mem::transmute(address);
+        register(heap, index) != 0
     }
 }

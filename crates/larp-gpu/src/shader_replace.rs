@@ -461,8 +461,13 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
-    let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+    let (interfaces, mut paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    paths.retain(|p| {
+        let rejected = p.file_name().and_then(|n| n.to_str()).is_some_and(retired_replacement);
+        if rejected { tracing::warn!(file=?p.file_name(), "ignoring retired Vodka replacement"); }
+        !rejected
+    });
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -800,6 +805,12 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
+include!("retired_shaders.rs");
+
+fn retired_replacement(name: &str) -> bool {
+    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|tail| tail.starts_with('.')))
+}
+
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
