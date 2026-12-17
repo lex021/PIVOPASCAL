@@ -553,6 +553,24 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+// Pascal interior glare workaround, cgz12345/vodka-legacy #78.
+// Deliberately opt in per hash. Never interpret "1" or "all" as a global override.
+fn quad_exceptions(value: &str) -> Vec<u64> {
+    value.split(',').map(str::trim).filter(|word| word.len() == 16 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter_map(|word| u64::from_str_radix(word, 16).ok()).collect()
+}
+
+fn no_live_quads(hash: u64) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| quad_exceptions(&std::env::var("LARP_NO_LIVE_QUADS").unwrap_or_default())).contains(&hash)
+}
+
+#[test]
+fn live_quad_exceptions_are_selective() {
+    assert!(quad_exceptions("1,all,*,0,").is_empty());
+    assert_eq!(quad_exceptions(" 35dff73759428365, junk, 43FC2AF1F70920F1 "), [0x35dff73759428365, 0x43fc2af1f70920f1]);
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
@@ -560,6 +578,9 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if no_live_quads(by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {

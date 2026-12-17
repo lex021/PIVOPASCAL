@@ -33,6 +33,7 @@ use crate::{HleExport, HleModule};
 
 pub(crate) mod menumouse;
 pub mod mnk;
+mod taps;
 pub mod playstation;
 mod haptics;
 mod ps5_trigger;
@@ -463,7 +464,8 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     keys.retain(|key| key.virtual_key != 0x76);
-    mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+    mnk::MENU_OPEN.store(taken, Ordering::Release);
+    mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
     if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
@@ -663,6 +665,7 @@ struct Slot {
 }
 
 struct State {
+    taps: taps::Taps,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -716,6 +719,7 @@ impl Hub {
             rumble: AtomicU64::new(0),
             source: Mutex::new(source),
             state: Mutex::new(State {
+                taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -880,14 +884,15 @@ impl State {
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
-        let typed = match mnk::sample(&keys) {
-            Some(pad) => pad,
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
-            None => fallback(&keys),
+        let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
+            Some(sample) => (sample.pad, sample.retain_taps),
+            None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
+            None => (fallback(&keys), false),
         };
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
+        let typed = self.taps.poll(typed, retain_taps, now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1020,7 +1025,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
-    let state = hub.state();
+    let mut state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
             .history
@@ -1046,7 +1051,15 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, hub.index(device), found, true);
-    hand(out, found)
+    let seen = found.and_then(|reading| match reading.value {
+        Value::Pad(pad) => Some(pad),
+        Value::Keys(_) => None,
+    });
+    let result = hand(out, found);
+    if result == S_OK && let Some(pad) = seen {
+        state.taps.read(pad);
+    }
+    result
 }
 
 /// Counts what a reading call on `device` answers (`stats`).

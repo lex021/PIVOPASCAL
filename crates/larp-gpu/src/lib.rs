@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+mod ambient;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -77,6 +78,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod detile_gpu;
 mod drivercache;
 mod mesh_fallback;
 mod mesh_headers;

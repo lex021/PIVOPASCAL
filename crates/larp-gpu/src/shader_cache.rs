@@ -203,6 +203,7 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            if *name=="LARP_EARLY_DEPTH_RECOVER" && std::env::var(name).as_deref()!=Ok("1"){continue;}
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {

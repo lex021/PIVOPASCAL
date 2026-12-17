@@ -95,7 +95,7 @@ struct Line {
     full: usize,
 }
 
-const MAX_BATCH: usize = 8;
+const MAX_BATCH: usize = 16;
 
 impl Line {
     fn full_limit(&self) -> bool {
@@ -107,7 +107,7 @@ impl Line {
         // Never delay an existing drain behind later work. With multiple overlapping
         // drains, single-step after the first boundary until all waiters have returned.
         let boundary = self.drain_at.saturating_sub(self.done).max(1);
-        let limit = if self.full > 0 { 2 } else { MAX_BATCH };
+        let limit = if self.full > 0 { 2 } else if self.waiters != 0 { 8 } else { MAX_BATCH };
         self.queue.len().min(limit).min(boundary as usize)
     }
 }
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn private_batch_counts_towards_limit_and_stops_at_drain() {
         let mut line = super::Line {
-            queue: (0..12).map(|_| (Work::Call(Box::new(|| {})), None)).collect(),
+            queue: (0..super::MAX_BATCH+4).map(|_| (Work::Call(Box::new(|| {})), None)).collect(),
             pushed: 64, done: 0, waiters: 0, sleeping: false, drain_at: u64::MAX, full: 0,
         };
         assert!(line.full_limit());

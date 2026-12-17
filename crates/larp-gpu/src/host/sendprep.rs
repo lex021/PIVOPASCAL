@@ -35,7 +35,7 @@ fn min_weight() -> u64 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or_else(|| {
                 let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-                if logical <= 12 { 512 } else { 256 }
+                if logical <= 12 { 512 } else if logical <=16 {384} else { 256 }
             })
     })
 }

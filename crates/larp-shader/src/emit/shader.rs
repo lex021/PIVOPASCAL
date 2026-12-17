@@ -461,6 +461,7 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    quad_masked: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -570,6 +571,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            quad_masked: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -957,6 +959,7 @@ impl Shader {
     /// centre). A killed pixel goes on as a helper of its quad: it writes no
     /// target, no depth or stencil and stores nothing.
     pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
+        self.quad_masked = true;
         use super::bitcode::{Bin, Cast, pred};
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
@@ -1003,6 +1006,11 @@ impl Shader {
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
+            if self.pixel && !self.quad_masked && !used.discard && !used.uav_writes && !used.rovs
+                && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+                && std::env::var("LARP_EARLY_DEPTH_RECOVER").as_deref()==Ok("1") {
+                self.flags |= flags::EARLY_DEPTH;
+            }
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),

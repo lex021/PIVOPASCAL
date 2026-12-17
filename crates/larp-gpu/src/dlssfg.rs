@@ -389,6 +389,8 @@ pub struct Camera {
     pub aspect: f32,
 }
 
+pub(crate) fn current_camera() -> Option<Camera> { CAMERA_SOURCE.get().and_then(|read| read()) }
+
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
 /// Sets what reads the title's camera on the thread that records its

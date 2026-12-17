@@ -61,6 +61,7 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
+    pub(crate) ambient: Option<crate::ambient::Role>,
     cull: bool,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
@@ -134,6 +135,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes, &full.to_hex()[..16])).flatten(),
                 container: bytes.to_vec(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -393,6 +395,7 @@ impl Shader {
         let stage = |kind: &'static str, host| Arc::new(Shader {
             stage: kind,
             hash: format!("{}.hybrid.{kind}", self.hash),
+            ambient: self.ambient,
             cull: self.cull,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -439,6 +442,7 @@ impl Shader {
         let cs = Arc::new(Shader {
             stage: "compute",
             hash: self.hash.clone(),
+            ambient: self.ambient,
             cull: self.cull,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -484,6 +488,7 @@ impl Shader {
         let vs = Arc::new(Shader {
             stage: "vertex",
             hash: format!("{}.vs", self.hash),
+            ambient: None,
             cull: false,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -637,6 +642,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        ambient: None,
         cull: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),

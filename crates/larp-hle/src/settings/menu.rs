@@ -233,25 +233,15 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             /* Delete */
             {
                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
-                    Ok(path) => format!(
-                        "Cleared {} (saved {}).",
-                        label,
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("bindings.ini")
-                    ),
+                    Ok(_) if ru::enabled(&s.file) => format!("{label} сброшено. Обновление значков после перезапуска."),
+                    Ok(_) => format!("Cleared {label}. Restart to update icons."),
                     Err(e) => format!("Cleared {}, could not save ({e}).", label),
                 });
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
-                    Ok(path) => format!(
-                        "Bound {} -> {name} ({}).",
-                        label,
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("bindings.ini")
-                    ),
+                    Ok(_) if ru::enabled(&s.file) => format!("{label} -> {name}. Обновление значков после перезапуска."),
+                    Ok(_) => format!("{label} -> {name}. Restart to update icons."),
                     Err(e) => format!("Could not bind {} -> {name} ({e}).", label),
                 });
             }

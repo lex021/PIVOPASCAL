@@ -1049,6 +1049,7 @@ fn wake_decoder_slot(index: u32) {
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
                     super::placement::console_float_mode();
+                    super::placement::audio_affinity();
                     if tuning().priority {
                         raise_for_audio();
                     }

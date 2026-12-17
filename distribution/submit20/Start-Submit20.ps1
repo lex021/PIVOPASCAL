@@ -13,10 +13,10 @@ function Resolve-GameFile([string]$InputPath) {
         return (Get-Item -LiteralPath $path).FullName
     }
 }
-foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','shader-replace\no-rt') {
+foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','bindings.ini','shader-replace\no-rt') {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) { throw "Missing $name. Extract the complete ZIP." }
 }
-Write-Host 'PIVOPASCAL  v0.2.0  |  Submit20 Hybrid  |  GTX 10' -ForegroundColor Magenta
+Write-Host 'PIVOPASCAL  v0.3.0  |  Submit20 Ambient Soft  |  GTX 10' -ForegroundColor Magenta
 $game = Resolve-GameFile $GamePath
 while (!$game) {
     if ($CheckOnly) { throw 'Invalid game path' }
@@ -45,6 +45,25 @@ $env:LARP_FSR_PATH = Join-Path $PSScriptRoot 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_LOG = 'off'
 $env:LARP_SUBMIT_AHEAD = '1'
+$env:LARP_EARLY_DEPTH_RECOVER = '1'
+$env:LARP_DYNAMIC_LPT = 'dynamic'
+$env:LARP_SUBRENDER_LPT = 'dynamic'
+$env:LARP_LPT_DYNAMIC_POP = '1'
+$env:LARP_LIGHTING_SPLIT = '0'
+$env:LARP_P11_SPLIT = '0'
+$env:LARP_AUDIO_CORES = 'primary'
+$env:LARP_MNK_BINDINGS = Join-Path $PSScriptRoot 'bindings.ini'
+$env:LARP_MNK = '1'
+$env:LARP_NO_LIVE_QUADS = '35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a'
+$env:LARP_AMBIENT = '0.72'
+$env:LARP_AMBIENT_SPECULAR = '0.75,0'
+$env:LARP_AMBIENT_SPECULAR_FILL = '1'
+$env:LARP_AMBIENT_ASIDE = '1'
+$env:LARP_AMBIENT_SOFT = '1'
+$env:LARP_GPU_DETILE = '1'
+$env:LARP_VIEW_REUSE = '1'
+$env:LARP_DEFER_CLOSE = '1'
+$env:LARP_DXCACHE_WARM = '1'
 $env:LARP_MESH_VS_MODE = '1'
 $env:LARP_MESH_BATCH = '1'
 $env:LARP_MESH_WINDOWS = '24'

@@ -519,6 +519,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 /// What a drain puts on the queue for the handles (`Host::texture_send`),
 /// in the order queued.
 pub(crate) enum Op {
+    GpuUpload { into: Arc<Hosted>, subresource:u32, prepared:crate::detile_gpu::Prepared },
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
     Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
@@ -1091,7 +1092,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
-            if d.upload.is_some() {
+            if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
             (id, d, shape, new, origin)
@@ -1125,6 +1126,7 @@ pub fn landed(into: Destination, ok: bool) {
         if let Some(upload) = d.upload {
             queue([upload]);
         }
+        if !d.gpu.is_empty() { queue(d.gpu); }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1238,6 +1240,7 @@ const PLACEMENT: u64 = 512;
 
 /// What a buffer's detiling made.
 struct Detiled {
+    gpu:Vec<Op>,
     upload: Option<Op>,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
@@ -1380,6 +1383,7 @@ fn detile(
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
+        gpu:Vec::new(),
         upload: None,
         base: std::ptr::null(),
         done: Vec::new(),
@@ -1434,11 +1438,46 @@ fn detile(
         total = total.next_multiple_of(PLACEMENT);
         f.Offset = total;
         total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes));
+        parts.push((level, slice, sub, f, rows, row_bytes,n));
     }
     if parts.is_empty() {
         return d;
     }
+    let gpu=count==DETILED_BYTES && !crate::cardmem::figures().is_some_and(|f| f.budget!=0 && f.used>f.target());
+    let mut cpu_parts = Vec::new();
+    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+        let source = (|| {
+            if !gpu || cpu || hashes { return None; }
+            let m = &layout.mips[(level - shift) as usize];
+            if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
+                || f.Footprint.Depth != 1
+            {
+                return None;
+            }
+            let (start, end) = place(layout, level - shift, slice);
+            let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+            let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+            let source = bytes.get(start..end)?;
+            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+        })();
+        if let Some(prepared) = source {
+            d.done.push((level, slice));
+            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+        } else {
+            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+        }
+    }
+    if cpu_parts.is_empty() {
+        return d;
+    }
+    total = 0;
+    for p in &mut cpu_parts {
+        total = total.next_multiple_of(PLACEMENT);
+        p.3.Offset = total;
+        total += p.6;
+    }
+    let parts:Vec<_>=cpu_parts.into_iter().map(|(a,b,c,d,e,f,_)|(a,b,c,d,e,f)).collect();
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;

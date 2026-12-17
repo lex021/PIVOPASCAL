@@ -3003,3 +3003,13 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+
+pub fn translator_priority()->i32 { if std::thread::available_parallelism().is_ok_and(|n| n.get()<=16){-1}else{0} }
+static STREAM_BUSY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn update_dstorage_pressure(waiting:usize,oldest:Option<std::time::Instant>,urgent:bool)->bool{
+    static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    let on=*ON.get_or_init(||std::env::var("LARP_THIN_STREAM_YIELD").as_deref()==Ok("1"));
+    if on { STREAM_BUSY.store(waiting>0 && (urgent||waiting>=16||oldest.is_some_and(|t|t.elapsed().as_millis()>=8)),std::sync::atomic::Ordering::Relaxed); }
+    on
+}

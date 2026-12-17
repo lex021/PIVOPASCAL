@@ -2002,3 +2002,11 @@ mod placed_view_tests {
         assert_ne!(first[1], third[1]);
     }
 }
+
+pub(crate) fn host_gpu_handle(
+    handle: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE> {
+    let (heap, index) = shader_slot(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(host.gpu_handle(index))
+}

@@ -110,7 +110,7 @@ fn asynchronous() -> bool {
 }
 
 fn threads() -> usize {
-    super::apu::threads_for(std::thread::available_parallelism().map_or(2, |n| n.get()), 8, 2)
+    super::apu::threads_for(super::placement::audio_cores(true), 8, 2)
 }
 
 pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
@@ -148,6 +148,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .name(format!("larp-dsp-{i}"))
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
+                        crate::modules::placement::audio_affinity();
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                         };

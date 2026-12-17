@@ -823,7 +823,7 @@ impl Feed {
             };
             let data = piece.data;
             let group = &mut writes[block.first..block.first + block.count];
-            if !block.has_overlap {
+            if !block.has_overlap && (block.count < 4 || block_len > 256 * 1024) {
                 // Non-overlapping writes are already sorted by `w.at`: stream
                 // strictly sequentially into write-combined upload memory.
                 let mut cursor = block.start;
@@ -1207,7 +1207,7 @@ fn flush_sharded_batch(
         let Piece { buffer, offset, data, arena } = piece;
         let group = &mut writes[block.first..block.first + block.count];
         let block_seq = group.iter().map(|w| w.seq).max().unwrap_or(0);
-        if !block.has_overlap {
+        if !block.has_overlap && (block.count < 4 || block_len > 256 * 1024) {
             let mut cursor = block.start;
             for w in group.iter() {
                 if w.at > cursor {

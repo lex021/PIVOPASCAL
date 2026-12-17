@@ -756,3 +756,65 @@ mod tests {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
     }
 }
+
+
+mod scheduling {
+    use super::*;
+    #[derive(Default)]
+    pub(super) struct Masks { pub primaries:u64,pub fast:u64,pub efficiency:u64 }
+    fn select(cores:&[(u8,u64)],allowed:u64)->Masks {
+        let mut m=Masks::default();
+        let class=cores.iter().filter(|(_,bits)|bits&allowed!=0).map(|p|p.0).max();
+        for &(c,bits) in cores {
+            let b=bits&allowed;
+            if Some(c)==class {m.fast|=b; m.primaries|=b&b.wrapping_neg();}
+            else {m.efficiency|=b;}
+        }
+        m
+    }
+    pub(super) fn topology()->&'static Masks {
+        static M:OnceLock<Masks>=OnceLock::new();
+        M.get_or_init(||{
+            let process=host!("kernel32.dll","GetCurrentProcess": extern "system" fn()->*mut c_void)();
+            let get=host!("kernel32.dll","GetProcessAffinityMask": extern "system" fn(*mut c_void,*mut usize,*mut usize)->i32);
+            let(mut a,mut b)=(0,0);
+            if get(process,&mut a,&mut b)==0{return Masks::default()}
+            select(&classed_cores().unwrap_or_default(),a as u64)
+        })
+    }
+    pub(super) fn apply(mask:u64) {
+        if mask!=0 {
+            let set=host!("kernel32.dll","SetThreadAffinityMask":extern "system" fn(*mut c_void,usize)->usize);
+            set(current_thread(),mask as usize);
+        }
+    }
+    #[test] fn respects_restricted_smt_pairs(){
+        let m=select(&[(1,3),(1,12),(0,48),(2,64)],62);
+        assert_eq!((m.primaries,m.fast,m.efficiency),(6,14,48));
+        assert_eq!(select(&[],u64::MAX).primaries,0);
+    }
+}
+pub(crate) fn audio_affinity(){
+    let m=scheduling::topology();
+    let mask=match std::env::var("LARP_AUDIO_CORES").unwrap_or_default().as_str(){
+        "all"|"off"=>0,"fast"=>m.fast,_=>m.primaries,
+    };
+    scheduling::apply(mask);
+}
+pub fn effective_frame_threads()->usize{
+    let n=scheduling::topology().fast.count_ones() as usize;
+    if n==0{std::thread::available_parallelism().map_or(4,|p|p.get())}else{n}
+}
+pub(crate) fn background_ecores_count()->usize{scheduling::topology().efficiency.count_ones() as usize}
+pub(crate) fn bind_background_ecores(_reader:bool){
+    if background_ecores_count()>=4{scheduling::apply(scheduling::topology().efficiency)}
+}
+
+pub(crate) fn audio_cores(physical:bool)->usize {
+    let n=if physical{
+        let primaries=scheduling::topology().primaries.count_ones() as usize;
+        if primaries>0 {primaries} else {effective_frame_threads().div_ceil(2)}
+    }else{effective_frame_threads()};
+    std::env::var("LARP_AUDIO_CPUS").ok().and_then(|v|v.trim().parse::<usize>().ok())
+        .filter(|&cap|cap>0).map_or(n,|cap|n.min(cap))
+}

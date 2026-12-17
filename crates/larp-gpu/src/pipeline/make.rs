@@ -41,6 +41,7 @@ use super::host::{GraphicsState, HostPipeline};
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
+    donation: donation::Priority,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -72,6 +73,7 @@ impl Pending {
         Pending {
             shaders,
             graphics,
+            donation: Default::default(),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key,
@@ -90,6 +92,7 @@ impl Pending {
         Pending {
             shaders: base.shaders.clone(),
             graphics: None,
+            donation: Default::default(),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key: quad_key(&base.key),
@@ -630,6 +633,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _priority = p.donation.wait();
         let _waiter = DoneWaiter::enter();
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -967,7 +971,8 @@ fn until_made(p: &Pending, left: Duration) {
         return;
     }
     let started = Instant::now();
-    let _waiter = DoneWaiter::enter();
+    let _priority = p.donation.wait();
+        let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -1983,7 +1988,10 @@ fn workers() -> bool {
                         };
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        {
+                            let _owner = p.donation.owner();
+                            p.make();
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2082,5 +2090,77 @@ mod tests {
         assert!(!leaves(15, 12, true));
         assert!(leaves(15, 12, false));
         assert!(!leaves(11, 12, false));
+    }
+}
+
+mod donation {
+    use std::sync::{Mutex,OnceLock};
+    use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::*};
+
+    #[derive(Default)]
+    struct State { tid:u32, base:i32, waiters:usize, boosted:bool }
+    #[derive(Default)]
+    pub(super) struct Priority(Mutex<State>);
+    pub(super) struct Guard<'a>(&'a Priority,bool);
+    impl State {
+        fn sync(&mut self){
+            static TARGET:OnceLock<i32>=OnceLock::new();
+            let level=*TARGET.get_or_init(||match std::env::var("LARP_PIPELINE_HOLD_PRIORITY").as_deref(){
+                Ok("normal")=>0,Ok("off")=>-15,_=>1
+            });
+            let boost=self.waiters>0 && self.base<level;
+            if self.tid==0 || self.boosted==boost{return}
+            // The owner cannot finish this task or start another one while the mutex is held.
+            unsafe {
+                let t=OpenThread(THREAD_SET_LIMITED_INFORMATION,0,self.tid);
+                if !t.is_null(){
+                    if SetThreadPriority(t,if boost{level}else{self.base})!=0 {self.boosted=boost;}
+                    CloseHandle(t);
+                }
+            }
+        }
+    }
+    impl Priority {
+        pub(super) fn owner(&self)->Guard<'_>{
+            let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());
+            // SAFETY: this worker owns the task for the duration of the guard.
+            unsafe {s.tid=GetCurrentThreadId();s.base=GetThreadPriority(GetCurrentThread());}
+            s.sync();
+            Guard(self,true)
+        }
+        pub(super) fn wait(&self)->Guard<'_>{
+            let mut s=self.0.lock().unwrap_or_else(|e|e.into_inner());
+            s.waiters+=1;
+            s.sync();
+            Guard(self,false)
+        }
+    }
+    impl Drop for Guard<'_>{
+        fn drop(&mut self){
+            let mut s=self.0.0.lock().unwrap_or_else(|e|e.into_inner());
+            if self.1{
+                if s.boosted {unsafe { SetThreadPriority(GetCurrentThread(),s.base); }}
+                s.tid=0;s.boosted=false;
+            }else{s.waiters-=1;s.sync();}
+        }
+    }
+    #[test] fn owner_and_waiter_order_and_restoration(){
+        let p=Priority::default();
+        std::thread::spawn(move || {
+            let priority=||unsafe{GetThreadPriority(GetCurrentThread())};
+            assert_ne!(unsafe{SetThreadPriority(GetCurrentThread(),-1)},0);
+            let a=p.wait();
+            let o=p.owner();
+            let b=p.wait();
+            drop(a);
+            assert!(priority()>=0);
+            drop(o);
+            assert_eq!(priority(),-1);
+            let next=p.owner();
+            assert!(priority()>=0);
+            drop(b);
+            assert_eq!(priority(),-1);
+            drop(next);
+        }).join().unwrap();
     }
 }

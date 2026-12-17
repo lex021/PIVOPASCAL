@@ -252,6 +252,11 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        // Stable class for the whole recording, including later chunks.
+        if (op==RESET || op==Plain::SET_PIPELINE as u64) && args.first().is_some_and(|&a|a!=0)
+            && let Some(r)=&self.recording && r.cost_class.load(Acquire)==0 {
+            r.cost_class.store(1+((args[0]>>4).wrapping_mul(0x9e3779b97f4a7c15)>>54),Release);
+        }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -293,6 +298,7 @@ impl Front {
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
+            recording.queued_words.fetch_add(words.len() as u64, std::sync::atomic::Ordering::Relaxed);
             inner.chunks.push_back(words);
             if !refs.is_empty() {
                 inner.refs.extend(refs);
@@ -453,6 +459,9 @@ pub(crate) struct Recording {
     moved: Condvar,
     abandoned: AtomicBool,
     /// Chunks handed over, and translated.
+    cost_class: AtomicU64,
+    queued_words: AtomicU64,
+    urgent: AtomicBool,
     handed: AtomicU64,
     translated: AtomicU64,
 }
@@ -483,6 +492,9 @@ impl Recording {
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            cost_class: AtomicU64::new(0),
+            queued_words: AtomicU64::new(0),
+            urgent: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
         }
@@ -621,7 +633,16 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
+            let words=chunk.len() as u64;
+            self.queued_words.fetch_sub(words, std::sync::atomic::Ordering::Relaxed);
+            let start=(dynamic_lpt() && words>=256).then(std::time::Instant::now);
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            if let Some(start)=start {
+                let rate=self.rate();
+                let ns=(start.elapsed().as_nanos() / u128::from(words)).clamp(1,10000) as u64;
+                let old=rate.load(Acquire);
+                rate.store((old*7+ns+4)/8,Release);
+            }
             prev = Some((chunk, closed));
         }
     }
@@ -681,7 +702,8 @@ fn threads() -> usize {
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    // Leave room for streaming and Submit Ahead on 8C/16T.
+    if cpus == 16 && crate::submitahead::on() { 7 } else { (cpus / 2).clamp(2, 8) }
 }
 
 fn start() {
@@ -694,12 +716,14 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
+                        if let Some(r) = pop_ready(&mut ready) {
                             break r;
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                let urgent=recording.urgent.swap(false,std::sync::atomic::Ordering::AcqRel);
+                if i>=n.saturating_sub(2) && !urgent && super::STREAM_BUSY.load(Acquire){std::thread::yield_now();}
                 recording.run_guarded();
             }
         };
@@ -806,6 +830,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 if let Some((first, rest)) = promoted.split_first() {
                     first_claimed = Some(first.clone());
                     for r in rest.iter().rev() {
+                        r.urgent.store(true, Release);
                         ready.push_front(r.clone());
                     }
                 }
@@ -1869,4 +1894,90 @@ mod upload_tests {
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
     }
+}
+
+// Select a recording, never a chunk: per-list order and the front-end's
+// explicit submission dependencies take precedence over cost estimates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LptMode {
+    Off,
+    TopN(usize),
+    Dynamic,
+    All,
+}
+
+fn parse_lpt_mode(val: Option<&str>) -> LptMode {
+    let Some(val) = val else {
+        return LptMode::Dynamic;
+    };
+    let s = val.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "0" | "off" | "false" | "no" => LptMode::Off,
+        "all" | "full" => LptMode::All,
+        "dyn" | "dynamic" | "auto" => LptMode::Dynamic,
+        "top6" => LptMode::TopN(6),
+        "1" | "on" | "true" | "top4" => LptMode::TopN(4),
+        _ => match s.parse::<usize>() {
+            Ok(0) => LptMode::Off,
+            Ok(n) => LptMode::TopN(n.min(32)),
+            Err(_) => LptMode::Dynamic,
+        },
+    }
+}
+
+static WORD_COST:[AtomicU64;1032]=[const {AtomicU64::new(100)};1032];
+impl Recording{
+    fn rate(&self)->&'static AtomicU64{
+        let k=self.cost_class.load(Acquire) as usize;
+        &WORD_COST[if k==0 {self.kind as usize%8}else{k+7}]
+    }
+}
+fn lpt_mode()->LptMode {
+    static MODE:std::sync::OnceLock<LptMode>=std::sync::OnceLock::new();
+    *MODE.get_or_init(||parse_lpt_mode(std::env::var("LARP_DYNAMIC_LPT").ok().as_deref()))
+}
+fn dynamic_lpt()->bool{lpt_mode()!=LptMode::Off}
+fn choose_ready(q:&VecDeque<Arc<Recording>>,mode:LptMode,turn:u64)->usize{
+    if q.len()<2 || mode==LptMode::Off || q[0].urgent.load(Acquire){return 0}
+    let limit=match mode{
+        LptMode::TopN(n) if turn%(n as u64+1)==n as u64=>return 0,
+        LptMode::Dynamic if turn%8==7=>return 0,
+        LptMode::All=>128,
+        _=>q.len().min(128)
+    };
+    // Ready entries have no pending dependencies. Never reorder commands
+    // inside one entry. Equal cost keeps arrival order.
+    let mut best=0;
+    let mut max=if mode==LptMode::Dynamic {1_200_000-1} else {0};
+    for (i,r) in q.iter().take(limit).enumerate(){
+        if r.urgent.load(Acquire){return i}
+        let cost=r.queued_words.load(Acquire).saturating_mul(r.rate().load(Acquire));
+        if cost>max {best=i;max=cost;}
+    }
+    best
+}
+fn pop_ready(q:&mut VecDeque<Arc<Recording>>)->Option<Arc<Recording>>{
+    static TURN:AtomicU64=AtomicU64::new(0);
+    if q.len()<2 {return q.pop_front()}
+    let i=choose_ready(q,lpt_mode(),TURN.fetch_add(1,std::sync::atomic::Ordering::Relaxed));
+    q.remove(i)
+}
+#[test]
+fn dynamic_cost_and_fairness(){
+    let q=VecDeque::from([Arc::new(Recording::new(0)),Arc::new(Recording::new(0)),Arc::new(Recording::new(0))]);
+    for r in q.iter().skip(1){r.queued_words.store(2_000_000,Release);}
+    assert_eq!(choose_ready(&q,LptMode::Dynamic,0),1);
+    assert_eq!(choose_ready(&q,LptMode::Dynamic,7),0);
+    assert_eq!(choose_ready(&q,LptMode::Off,0),0);
+    q[2].urgent.store(true,Release);
+    assert_eq!(choose_ready(&q,LptMode::Dynamic,0),2);
+}
+#[test]
+fn ready_preserves_urgent_and_ties(){
+    let mut q=VecDeque::from([Arc::new(Recording::new(0)),Arc::new(Recording::new(0))]);
+    q[0].urgent.store(true,Release);
+    q[1].queued_words.store(1024,Release);
+    assert!(pop_ready(&mut q).unwrap().urgent.load(Acquire));
+    assert_eq!(pop_ready(&mut q).unwrap().queued_words.load(Acquire),1024);
+    assert!(pop_ready(&mut q).is_none());
 }

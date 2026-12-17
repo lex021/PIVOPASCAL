@@ -266,11 +266,12 @@ pub(crate) fn threads_for(cpus: usize, per: usize, most: usize) -> usize {
 }
 
 fn threads() -> usize {
-    threads_for(std::thread::available_parallelism().map_or(4, |n| n.get()), 4, 4)
+    threads_for(super::placement::audio_cores(false), 4, 4)
 }
 
 fn raise_priority() {
     crate::modules::placement::console_float_mode();
+    crate::modules::placement::audio_affinity();
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };

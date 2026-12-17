@@ -245,6 +245,8 @@ fn ready() -> Option<&'static Ready> {
 }
 
 /// [`Ready`] if it is made, without making it.
+pub(crate) fn on() -> bool { made().is_some() }
+
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
