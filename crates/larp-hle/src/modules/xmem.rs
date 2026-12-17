@@ -728,6 +728,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     1
 }
 
+// Views do not overlap, so only the last start below the exclusive end
+// can reach into a clear from the left. Keep uncertain ranges on the usual path.
+fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    physical.views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0 && at.is_multiple_of(PAGE) && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|to| to <= base)
+    })
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -739,6 +757,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    if pages.is_null() && empty_clear(&physical, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory

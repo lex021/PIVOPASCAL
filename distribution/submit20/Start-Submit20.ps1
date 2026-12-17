@@ -1,4 +1,4 @@
-﻿param([string]$GamePath, [switch]$CheckOnly)
+﻿param([string]$GamePath, [switch]$CheckOnly, [switch]$MemoryReport)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $ru = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ru'
@@ -16,7 +16,7 @@ function Resolve-GameFile([string]$InputPath) {
 foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','bindings.ini','shader-replace\no-rt') {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) { throw "Missing $name. Extract the complete ZIP." }
 }
-Write-Host 'PIVOPASCAL  v0.3.0  |  Submit20 Ambient Soft  |  GTX 10' -ForegroundColor Magenta
+Write-Host 'PIVOPASCAL  v0.4.0  |  Submit20 Enhanced Performance  |  GTX 10' -ForegroundColor Magenta
 $game = Resolve-GameFile $GamePath
 while (!$game) {
     if ($CheckOnly) { throw 'Invalid game path' }
@@ -71,6 +71,19 @@ $env:LARP_MESH_WINDOW_MIB = '32'
 $env:LARP_CARD_TABLES = '1'
 $env:LARP_SEND_AS_PREPARED = '1'
 $env:LARP_SEND_AS_PREPARED_PARTS = '3'
+$env:LARP_COPY_SLAB = '1'
+$env:LARP_COPY_SLAB_REUSE = '1'
+$env:LARP_RESIDENCY_ALIAS_POOL = '1'
+$env:LARP_COMPACT_TEXTURES = '1'
+$env:LARP_SEND_AS_PREPARED_MAX_INFLIGHT = '2'
+$env:LARP_DSTORAGE_ZLIB_CAP_MB = '8192'
+$env:LARP_UNIFORM_FIRST_LANE = '0'
+$env:LARP_LOOP_EXIT = '0'
+if ($MemoryReport) {
+    $logDir = Join-Path $PSScriptRoot 'logs'
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $env:LARP_MEMORY_CSV = Join-Path $logDir ("memory-{0:yyyyMMdd-HHmmss}.csv" -f (Get-Date))
+}
 $env:LARP_WARM_MANIFEST = '1'
 $launchArgs = @('run', $game, '--execute', '--console', 'series-s', '--', '-skipToIIS')
 & "$PSScriptRoot\vodka.exe" @launchArgs

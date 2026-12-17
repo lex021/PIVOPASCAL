@@ -762,6 +762,7 @@ impl Module {
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
+            self.dedup_discards();
             self.drop_dead();
             self.dedup_barriers();
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
@@ -782,6 +783,37 @@ impl Module {
             return Some(bits as u32);
         }
         None
+    }
+
+    /// #2512: a discard is idempotent for the exact same SSA predicate
+    /// in one block. Keep its first position relative to every side effect.
+    fn dedup_discards(&mut self) {
+        if !self.pixel_stage {
+            return;
+        }
+        let Some(discard) = self.funcs.iter().position(|f| f.name == "dx.op.discard") else {
+            return;
+        };
+        let mut seen = Vec::new();
+        for b in 0..self.blocks.len() {
+            seen.clear();
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            body.retain(|&id| {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { return true };
+                if *f as usize != discard || args.len() != 2 {
+                    return true;
+                }
+                let cond = args[1];
+                if self.int_k(cond) == Some((1, 0)) || seen.contains(&cond) {
+                    return false;
+                }
+                if matches!(cond, V::Inst(_)) {
+                    seen.push(cond);
+                }
+                true
+            });
+            self.blocks[b].body = body;
+        }
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
@@ -8749,7 +8781,7 @@ mod tests {
     #[test]
     fn guarded_selects_preserve_different_demands_effects_and_loop_edges() {
         for consumer in 0..6 {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let entry = s.entry;
             let ptr = s.m.global("varying", s.t.i32, 3);
             let x = s.m.load(entry, ptr);
@@ -8902,7 +8934,7 @@ mod tests {
             &[0x7f80_0000],
         ];
         for native in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let block = s.entry;
             let ptr = s.m.global("bits", s.t.i32, 3);
             let x = s.m.load(block, ptr);
@@ -8927,7 +8959,7 @@ mod tests {
     #[test]
     fn f16_round_trip_folds_only_the_widening_use_and_only_with_fast_fp() {
         for fast in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             s.m.set_fast_fp(fast);
             let b = s.entry;
             let float = s.m.global("f", s.t.f32, 3);
@@ -8992,7 +9024,7 @@ mod tests {
     #[test]
     fn countbits_lane_masks_fold_at_every_boundary() {
         for bound in [31, 63, 64, u32::MAX] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let ptr = s.m.global("x", s.t.i32, 3);
             let input = s.m.load(b, ptr);
@@ -9040,7 +9072,7 @@ mod tests {
 
     #[test]
     fn uniform_lane_reads_drop_with_their_ballot_and_helper_fallback() {
-        let mut s = Shader::new(true);
+        let mut s = crate::emit::shader::Shader::new(true);
         let b = s.entry;
         let i32t = s.t.i32;
         let i1t = s.t.i1;
@@ -9119,7 +9151,7 @@ mod tests {
 
     #[test]
     fn group_id_broadcast_folds_but_a_potentially_mutable_buffer_does_not() {
-        let mut s = Shader::new(false);
+        let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let i32t = s.t.i32;
         let ptr = s.m.global("out", i32t, 3);
@@ -9171,7 +9203,7 @@ mod tests {
             (true, false, false),
             (true, true, true),
         ] {
-            let mut s = Shader::new(pixel);
+            let mut s = crate::emit::shader::Shader::new(pixel);
             let b = s.entry;
             let p = s.m.global("out", s.t.f32, 3);
             let f = s.m.load(b, p);
@@ -9475,7 +9507,7 @@ mod tests {
 
     #[test]
     fn hoists_shared_table_reads_and_uniform_heap_handles_out_of_a_loop() {
-        let mut s = Shader::new(false);
+        let mut s = crate::emit::shader::Shader::new(false);
         let entry = s.entry;
         let preheader = s.m.new_block();
         let header = s.m.new_block();
@@ -9573,7 +9605,7 @@ mod tests {
     fn coalesces_two_three_and_four_raw_dwords_with_original_extracts() {
         for float in [false, true] {
             for width in 2..=4 {
-                let mut s = Shader::new(false);
+                let mut s = crate::emit::shader::Shader::new(false);
                 let b = s.entry;
                 let handle = s.root_srv_handle(3);
                 let ptr = s.m.global("offset", s.t.i32, 3);
@@ -9616,7 +9648,7 @@ mod tests {
     #[test]
     fn raw_widening_accepts_or_offsets_only_when_they_cannot_overlap() {
         for aligned in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let handle = s.root_srv_handle(3);
             let ptr = s.m.global("offset", s.t.i32, 3);
@@ -9659,7 +9691,7 @@ mod tests {
     #[test]
     fn raw_widening_can_continue_through_a_linear_edge_until_a_barrier() {
         for barrier in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let next = s.m.new_block();
             let handle = s.root_srv_handle(3);
@@ -9690,7 +9722,7 @@ mod tests {
 
     #[test]
     fn joins_adjacent_masked_reads_and_offsets_each_extract() {
-        let mut s = Shader::new(false);
+        let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let handle = s.root_srv_handle(3);
         let zero = s.m.i32(0);
@@ -9734,7 +9766,7 @@ mod tests {
             (true, false, true),
             (false, true, true),
         ] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let entry = s.entry;
             let left = s.m.new_block();
             let right = s.m.new_block();
@@ -9815,7 +9847,7 @@ mod tests {
             (&[3], 8, 3, &[1]),
             (&[2, 3], 8, 3, &[0, 1]),
         ] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let row = s.m.i32(7);
             let load = structured(&mut s, b, row);
@@ -9845,7 +9877,7 @@ mod tests {
     #[test]
     fn a_structured_load_above_is_used_again_below() {
         for stored in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let (entry, below) = (s.entry, s.m.new_block());
             let other = s.m.new_block();
             let uav = s.root_uav_handle(3);
@@ -9878,7 +9910,7 @@ mod tests {
     #[test]
     fn raw_coalescing_respects_stores_atomics_barriers_and_status() {
         for hazard in 0..5 {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let index = s.m.i32(0);
             let four = s.m.i32(4);
@@ -9914,7 +9946,7 @@ mod tests {
     #[test]
     fn raw_coalescing_does_not_assume_wrapping_or_saturating_adds_are_affine() {
         for bound in [u32::MAX - 3, 0x7fff_fffc] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             let handle = s.root_srv_handle(3);
             let ptr = s.m.global("offset", s.t.i32, 3);
@@ -9935,7 +9967,7 @@ mod tests {
 
     #[test]
     fn coalesces_guarded_offsets_from_tagged_heap_entries_and_view_shifts() {
-        let mut s = Shader::new(false);
+        let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let table = s.root_srv_handle(SLOT_TABLES);
         let shifts = s.root_srv_handle(SLOT_SHIFTS);
@@ -10036,7 +10068,7 @@ mod tests {
 
     #[test]
     fn preserves_overflow_fallback_only_when_it_can_change_the_address() {
-        let mut s = Shader::new(false);
+        let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let ptr = s.m.global("offset", s.t.i32, 3);
         let x = s.m.load(b, ptr);
@@ -10354,7 +10386,7 @@ mod tests {
     #[test]
     fn fast_float_peep_holes_keep_strict_operations_and_nontrivial_clamps() {
         for fast in [false, true] {
-            let mut s = Shader::new(false);
+            let mut s = crate::emit::shader::Shader::new(false);
             let b = s.entry;
             s.m.set_fast_fp(fast);
             let ty = s.t.f32;
@@ -13851,6 +13883,61 @@ mod pr3145_tests {
         assert_eq!(s.m.int_k(args1[2]), Some((32, 64)));
         assert_eq!(s.m.int_k(args1[4]), Some((8, 7)));
         assert!(matches!(s.m.op_of(e1), Some(Op::Extract(src, 2)) if *src == l1));
+    }
+
+    #[test]
+    fn discard_cleanup_does_not_change_a_clean_pixel_shader() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let col = s.m.i8(0);
+        s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, zero]);
+        s.m.terminate(b, Term::Ret);
+        let before = s.m.write();
+        s.m.dedup_discards();
+        assert_eq!(before, s.m.write());
+    }
+
+    #[test]
+    fn late_discards_are_exact_local_and_pixel_only() {
+        for pixel in [true, false] {
+            let mut s = crate::emit::shader::Shader::new(pixel);
+            let b = s.entry;
+            let end = s.m.new_block();
+            let p = s.m.global("input", s.t.i32, 3);
+            let x = s.m.load(b, p);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let no = s.m.bool(false);
+            let a = s.m.cmp(b, pred::NE, x, zero);
+            let other = s.m.cmp(b, pred::NE, x, one);
+            let value = s.m.select(b, a, x, one);
+            let col = s.m.int(8);
+            let col = s.m.int_const(col, 0);
+            let void = s.t.void;
+            let first = s.op(b, "discard", Attr::NoUnwind, void, 82, &[a]);
+            let store = s.op(b, "storeOutput.i32", Attr::NoUnwind, void, 5, &[zero, zero, col, value]);
+            let duplicate = s.op(b, "discard", Attr::NoUnwind, void, 82, &[a]);
+            let different = s.op(b, "discard", Attr::NoUnwind, void, 82, &[other]);
+            let never = s.op(b, "discard", Attr::NoUnwind, void, 82, &[no]);
+            let store2 = s.op(b, "storeOutput.i32", Attr::NoUnwind, void, 5, &[one, zero, col, value]);
+            s.m.terminate(b, Term::Br(end));
+            let later = s.op(end, "discard", Attr::NoUnwind, void, 82, &[a]);
+            s.m.terminate(end, Term::Ret);
+            s.m.optimise(DEAD);
+            let calls = |block: usize| s.m.blocks[block].body.iter().copied()
+                .filter(|&id| matches!(s.m.insts[id as usize].op, Op::Call(..)))
+                .map(V::Inst).collect::<Vec<_>>();
+            if pixel {
+                assert_eq!(calls(b), [first, store, different, store2]);
+            } else {
+                assert_eq!(calls(b), [first, store, duplicate, different, never, store2]);
+            }
+            assert_eq!(calls(end), [later]);
+            for call in [store, store2] {
+                assert!(matches!(s.m.op_of(call), Some(Op::Call(_, args)) if args[4] == value));
+            }
+        }
     }
 
     #[test]

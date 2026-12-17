@@ -8534,13 +8534,13 @@ impl State {
                         if raw.is_some() {
                             self.reuse_views.sync(view_reuse::Epoch::read(list,self.part,self.live.serial()));
                         }
-                        if let Some(slot)=raw.and_then(|k|self.reuse_views.raw_slots.get(&k).copied()) {
+                        if let Some(slot)=raw.and_then(|k|self.reuse_views.raw_get(k)) {
                             slot
                         } else {
                             let index = self.single(heap_key, host)?;
                             if let Some(resource) = host.make_held(index, &view) {
                                 self.held.push(HeldResource(resource));
-                                if let Some(key)=raw { self.reuse_views.raw_slots.insert(key,index); }
+                                if let Some(key)=raw { self.reuse_views.raw_put(key,index); }
                             }
                             index
                         }
@@ -10489,30 +10489,66 @@ struct StageKey {
     n:usize, input:[(u8,usize,u64,usize);4],
 }
 type StageValue=(D3D12_GPU_DESCRIPTOR_HANDLE,[(u8,u32);4]);
-#[derive(Default)]
+impl Default for StageMemo {
+    fn default() -> Self { Self { sets: Vec::new(), occupied: 0, recent: 0, tags: [[0;2];64] } }
+}
 struct StageMemo {
     sets:Vec<[Option<(StageKey,StageValue)>;2]>,
-    occupied:u64,
+    occupied: u64,
+    recent: u64,
+    // Small hot tag array rejects mismatches before fetching either full key.
+    tags: [[u16; 2]; 64],
 }
 impl StageMemo {
-    fn reset(&mut self){ self.occupied=0; }
-    fn index(k:&StageKey)->usize{HotTables::bucket((k.plan,k.input[0].2,k.pipeline))}
-    fn get(&mut self,k:&StageKey)->Option<StageValue>{
-        let i=Self::index(k);
-        if self.occupied&(1<<i)==0{return None}
-        let set=&mut self.sets[i];
-        let hit=set.iter().position(|v| v.as_ref().is_some_and(|(key,_)|key==k))?;
-        set.swap(0,hit);
-        set[0].as_ref().map(|(_,value)|*value)
+    fn reset(&mut self) { self.occupied = 0; }
+    #[inline]
+    fn address(k: &StageKey) -> (usize, u16) {
+        let v = (k.plan as u64).rotate_left(21) ^ k.pipeline as u64 ^ k.input[0].2;
+        let h = v.wrapping_mul(0x9e3779b97f4a7c15);
+        ((h >> 58) as usize, ((h >> 32) ^ k.seq ^ k.writes ^ k.input[0].1 as u64) as u16)
     }
-    fn put(&mut self,k:StageKey,h:D3D12_GPU_DESCRIPTOR_HANDLE,args:[(u8,u32);4]){
-        if self.sets.is_empty(){self.sets.resize_with(64,||[None,None]);}
-        let i=Self::index(&k);
-        let set=&mut self.sets[i];
-        set[1]=if self.occupied&(1<<i)==0 {None}else{set[0].take()};
-        set[0]=Some((k,(h,args)));
-        self.occupied|=1<<i;
+    #[inline]
+    fn get(&mut self, k: &StageKey) -> Option<StageValue> {
+        let (i, tag) = Self::address(k);
+        let bit = 1u64 << i;
+        if self.occupied & bit == 0 { return None; }
+        let first = usize::from(self.recent & bit != 0);
+        for way in [first, first ^ 1] {
+            if self.tags[i][way] != tag { continue; }
+            if let Some((key, value)) = &self.sets[i][way] {
+                if key == k {
+                    if way != first { self.recent ^= bit; }
+                    return Some(*value);
+                }
+            }
+        }
+        None
     }
+    fn put(&mut self, k: StageKey, h: D3D12_GPU_DESCRIPTOR_HANDLE, args: [(u8,u32);4]) {
+        if self.sets.is_empty() { self.sets.resize_with(64, || [None, None]); }
+        let (i, tag) = Self::address(&k);
+        let bit = 1u64 << i;
+        let way = usize::from(self.recent & bit == 0);
+        if self.occupied & bit == 0 { self.sets[i][way ^ 1] = None; }
+        self.tags[i][way] = tag;
+        self.sets[i][way] = Some((k, (h, args)));
+        self.recent ^= bit;
+        self.occupied |= bit;
+    }
+}
+#[test]
+fn promoted_tag_collision_and_reset() {
+    let mut m = StageMemo::default();
+    let key = |list| StageKey { list, ..Default::default() };
+    let args = |id| [(1,id);4];
+    for id in [1,2] { m.put(key(id), Default::default(), args(id as u32)); }
+    assert_eq!(m.get(&key(1)).unwrap().1, args(1));
+    m.put(key(3), Default::default(), args(3));
+    assert!(m.get(&key(2)).is_none());
+    assert_eq!(m.get(&key(1)).unwrap().1, args(1));
+    m.reset();
+    m.put(key(4), Default::default(), args(4));
+    assert!(m.get(&key(1)).is_none() && m.get(&key(3)).is_none());
 }
 #[test]
 fn promoted_epochs(){

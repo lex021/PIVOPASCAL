@@ -35,6 +35,8 @@ pub mod cardmem;
 mod cardtables;
 mod hostmem;
 mod poolheap;
+mod perf_flags;
+mod refill;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

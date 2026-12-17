@@ -116,7 +116,20 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+pub(crate) fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
+}
 impl Figures {
+    fn pressure_floor(&self) -> u32 {
+        if self.over_budget() {
+            MOST_PRESSURE
+        } else if self.budget != 0 && self.used > self.target() {
+            CARD_OVER_MOST
+        } else {
+            0
+        }
+    }
+    pub(crate) fn over_budget(&self) -> bool { self.budget != 0 && self.used > self.budget }
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -281,10 +294,10 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
+/// Whether FSR, Ray Reconstruction or frame generation takes card
 /// memory of its own ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::dlss::upscaler() == crate::dlss::FSR || crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
 fn placement_room() -> u64 {
@@ -441,5 +454,363 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+}
+
+// Streaming pressure adapted from skuza-oss/vodka v0.7.7 (LarpCity #5691).
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE: Mutex<(Pressure, Refusals)> =
+    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }));
+
+pub fn band_drop(band: u32) -> u32 {
+    texture_drop().max(adaptive_drop(pressure_level(), band))
+}
+
+pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    let far = band <= 1;
+    match level {
+        0 => 0,
+        1 => u32::from(far),
+        2 => u32::from(band <= 2),
+        3 => 1 + u32::from(far),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    /// Frames in a row under pressure, and calm.
+    hot: u32,
+    calm: u32,
+    /// Lowerings undone soon after, which lengthen the calm asked for.
+    bounces: u32,
+    /// Frames since the last lowering (saturating).
+    since_lower: u32,
+}
+
+/// One frame's figures for [`Pressure::step`].
+/// (LarpCity PR #5691.)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    /// Refusals remaining after accounting for an increase in the pool budget.
+    pub(crate) refused: u64,
+    /// The pool's use in thousandths of its budget.
+    pub(crate) pool_milli: u64,
+    /// The level the card alone asks for, or zero without a usable budget.
+    pub(crate) card_floor: u32,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+/// The most the card past its target but within budget asks for (far and middle
+/// bands thinned, the nearest whole).
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    /// At level 0, with no lowering behind it.
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    /// Steps by one frame's figures; the new level if it changed.
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        // Use the same floor for raising and recovery. A return to the
+        // margin allows levels 4 and 3 to unwind while still holding 2.
+        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.pool_milli >= 900 || self.level == floor {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct Refusals {
+    budget: u64,
+    space: u64,
+}
+impl Refusals {
+    // The same budget delta drives the elastic step and its pressure decision.
+    fn sample(&mut self, budget: u64, space: u64) -> Self {
+        let delta = Self { budget: budget.saturating_sub(self.budget), space: space.saturating_sub(self.space) };
+        *self = Self { budget, space };
+        delta
+    }
+}
+fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> u64 {
+    if next_budget.is_some_and(|next| next > budget) { space } else { refused }
+}
+fn texture_heap_room() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
+    })
+}
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    compaction_threshold_for(f, upscaler_on())
+}
+pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+}
+
+pub(crate) fn update_stream_budget() {
+    // Called only by the frame-token producer. Keep all sampling non-blocking
+    // with respect to the pressure controller itself.
+    let card = figures().filter(|f| f.budget != 0);
+    let Ok(mut state) = PRESSURE.try_lock() else { return };
+    let (p, seen) = &mut *state;
+    let (mut refused, mut pool_milli) = (0, 0);
+    if let Some((b, space, used, budget)) = crate::pager::pressure_sample() {
+        let delta = seen.sample(b, space);
+        let next = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+        refused = shortage(delta.budget.saturating_add(delta.space), delta.space, budget, next);
+        if budget > 0 { pool_milli = (u128::from(used) * 1000 / u128::from(budget)) as u64; }
+    }
+    let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_floor }) {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+    }
+}
+
+pub(crate) static ALIAS_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+// Called by the one-second sweep. No timestamp queries or GPU waits.
+pub(crate) fn sample_memory(now:u64) {
+    use std::io::Write;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path)=PATH.get_or_init(|| std::env::var_os("LARP_MEMORY_CSV").filter(|p| !p.is_empty()).map(Into::into)) else {return};
+    let prev=LAST.load(Relaxed);
+    if (prev!=0 && now.saturating_sub(prev)<30000) || LAST.compare_exchange(prev,now,Relaxed,Relaxed).is_err(){return}
+    let Some(f)=figures() else {return};
+    let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(path) else {return};
+    if file.metadata().is_ok_and(|m| m.len()==0) {
+        let _=writeln!(file,"pid,ms,frame,used,budget,target,tex_allocated,tex_used,copy_live,copy_kept,copy_reserved,pager_used,pager_budget,budget_refusals,space_refusals,moved_bytes,alias_priority_failures,pressure,kept_mips,fsr_active");
+    }
+    let [tex,taken]=crate::texheap::bytes().unwrap_or_default();
+    let (live,kept)=crate::ownedslab::stats();
+    let (budget_denied,space_denied,used,budget)=crate::pager::pressure_sample().unwrap_or_default();
+    let _=writeln!(file,"{},{now},{},{},{},{},{tex},{taken},{live},{kept},{},{used},{budget},{budget_denied},{space_denied},{},{},{},{},{}",std::process::id(),crate::frame::current(),f.used,f.budget,f.target(),crate::ownedslab::reserved(),crate::mips::moved_bytes(),ALIAS_FAILURES.load(Relaxed),pressure_level(),crate::mips::kept_bytes(),crate::fsr::active_count());
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+    const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: 0 };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: 0 };
+    const OVER_TARGET: Sample = Sample { card_floor: CARD_OVER_MOST, ..CALM };
+    fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn far_bands_are_thinned_first_and_the_nearest_last() {
+        for level in 0..=MOST_PRESSURE {
+            for band in 0..3 {
+                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
+            }
+            if level < MOST_PRESSURE {
+                for band in 0..=3 {
+                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
+                }
+            }
+        }
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(2, b)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 1]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_card_with_room_is_never_thinned() {
+        let mut p = Pressure::default();
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert!(run(&mut p, Sample { pool_milli: 950, ..CALM }, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn budget_growth_prevents_thinning_until_the_pool_stops_growing() {
+        let mut p = Pressure::default();
+        let mut budget = 3977 << 20;
+        for _ in 0..RAISE_FRAMES * MOST_PRESSURE {
+            let next = budget + (32 << 20);
+            let refused = shortage(102, 0, budget, Some(next));
+            assert_eq!(p.step(Sample { refused, ..PRESSED }), None);
+            budget = next;
+        }
+        assert_eq!(p.level, 0);
+        let refused = shortage(102, 0, budget, None);
+        assert_eq!(run(&mut p, Sample { refused, ..PRESSED }, RAISE_FRAMES), [1]);
+        assert_eq!(shortage(102, 0, budget, Some(budget)), 102);
+        assert_eq!(shortage(102, 0, budget, Some(budget - 1)), 102);
+    }
+
+    #[test]
+    fn a_space_refusal_is_counted_once_across_growing_and_steady_frames() {
+        for grows_first in [true, false] {
+            let mut seen = Refusals::default();
+            for delayed in [false, true] {
+                let mut charges = 0;
+                for i in 0..2 {
+                    let grows = grows_first == (i == 0);
+                    let budget = seen.budget + u64::from(grows);
+                    let space = seen.space + u64::from(delayed == (i == 1));
+                    let d = seen.sample(budget, space);
+                    let next = (d.budget > 0).then_some(2);
+                    charges += shortage(d.budget + d.space, d.space, 1, next);
+                }
+                assert_eq!(charges, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn pool_growth_does_not_hide_arena_or_card_pressure() {
+        let mut p = Pressure::default();
+        let mixed = shortage(102, 2, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        assert_eq!(mixed, 2);
+        assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
+        let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        let over = Sample { refused: covered, card_floor: CARD_OVER_MOST, ..PRESSED };
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
+    }
+
+    #[test]
+    fn refusals_raise_fast_and_calm_lowers_slowly() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        // Held at the most.
+        assert!(run(&mut p, PRESSED, 1000).is_empty());
+        // A full pool that takes what it asks for holds the level.
+        assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, CALM, 1), [3]);
+        // The card past its target presses as refusals do.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, OVER_TARGET, RAISE_FRAMES), [1]);
+    }
+
+
+    #[test]
+    fn the_card_past_its_target_thins_far_bands_only_and_holds() {
+        let mut p = Pressure::default();
+        // Raised to the card's most and held there, however long.
+        assert_eq!(run(&mut p, OVER_TARGET, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        // Refusals raise past it; the card past its target alone then
+        // lowers back to its most, not below.
+        let hot = Sample { refused: 5, pool_milli: 1000, ..OVER_TARGET };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let levels = run(&mut p, OVER_TARGET, 1_000_000);
+        assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
+        assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn only_usage_past_a_valid_budget_can_thin_near_bands_without_refusals() {
+        for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
+            let f = Figures { budget, system: budget, used: 0 };
+            for (used, floor) in [
+                (0, 0),
+                (f.target(), 0),
+                (f.target() + 1, 2),
+                (budget, 2),
+                (budget + 1, 4),
+            ] {
+                assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
+            }
+        }
+        assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor(), 0);
+    }
+
+    #[test]
+    fn sustained_card_overruns_raise_to_four_then_recover_through_the_margin() {
+        // #1905: both the moving DXGI budget and a lower launch cap.
+        for (budget, used) in [(6629_u64, 6813_u64), (5800, 6377)] {
+            let f = Figures { budget: budget << 20, system: 6629 << 20, used: used << 20 };
+            let over = Sample { card_floor: f.pressure_floor(), ..CALM };
+            let mut p = Pressure::default();
+            for level in 1..=4 {
+                assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
+                assert_eq!(p.step(over), Some(level));
+            }
+            assert!(run(&mut p, over, 10_000).is_empty());
+            let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
+            assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
+            assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
+        }
+    }
+
+    #[test]
+    fn brief_budget_crossings_reset_the_raise_and_recovery_timers() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
+        let over = Sample { card_floor: MOST_PRESSURE, ..CALM };
+        for _ in 0..10 {
+            assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
+            assert_eq!(p.step(OVER_TARGET), None);
+        }
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
+        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert_eq!(p.step(over), None);
+        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert_eq!(p.step(OVER_TARGET), Some(3));
+        assert_eq!(run(&mut p, over, RAISE_FRAMES), [4]);
+        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(p.step(OVER_TARGET), Some(3));
+    }
+
+    #[test]
+    fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        // Pressed again at once: a bounce.
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [1]);
+        // Bounces are bounded.
+        for _ in 0..10 {
+            run(&mut p, PRESSED, RAISE_FRAMES);
+            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
     }
 }

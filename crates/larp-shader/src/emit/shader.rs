@@ -542,6 +542,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.pixel_stage = pixel;
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);

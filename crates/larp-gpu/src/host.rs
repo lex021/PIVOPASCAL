@@ -772,7 +772,11 @@ fn sweep() {
     DETILE_WARM.call_once(|| {let _ = std::thread::Builder::new().name("detile-warm".into()).spawn(|| {crate::query::prewarm(8); crate::detile_gpu::prewarm();});});
     crate::detile_gpu::trim_idle();
     crate::shadow::let_go_idle();
+    crate::heaps::second();
     crate::heaps::trim_idle_card_spare();
+    crate::ownedslab::sweep();
+    trim_memory20_spare(now);
+    crate::cardmem::sample_memory(now);
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -1104,7 +1108,10 @@ fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
     }
     invalidate_target_views();
     if crate::renderopt::release_held() {
-        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| {
+            let desc = unsafe { r.GetDesc() };
+            crate::renderopt::Reaped::new(*r, &desc)
+        })).collect());
     } else {
         objects.for_each(drop);
     }
@@ -2971,36 +2978,68 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
+    last_miss: u64,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, last_miss: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let Some(at) = self.kept.iter().rposition(|(_, s, _)| *s == size) else {
+            self.last_miss = now_ms();
+            return None;
+        };
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    fn give(&mut self, thing: T, size: u64, most: u64, bin_cap: u64) -> Option<T> {
+        if self.bytes + size > most || size.saturating_mul(1+self.kept.iter().filter(|(_, s, _)| *s == size).count() as u64) > bin_cap {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now_ms()));
         None
     }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn trim_memory20_spare(now: u64) {
+    let pressure = crate::cardmem::pressure_level();
+    let mut freed = Vec::new();
+    let mut pool = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let cooldown = now.saturating_sub(pool.last_miss) < 5000;
+    let window = match pressure { 2.. => 1000, 1 => 5000, _ => 15000 };
+    let age = if cooldown {2*window} else {window};
+    for i in (0..pool.kept.len()).rev() {
+        if now.saturating_sub(pool.kept[i].2) < age {continue}
+        let (chunk,size,_) = pool.kept.remove(i);
+        pool.bytes -= size;
+        for (index,n) in [(1,1),(2,size),(3,1),(4,size)] { ALIVE[index].fetch_sub(n,Ordering::Relaxed); }
+        freed.push(chunk);
+    }
+    drop(pool);
+    drop(freed);
+}
+
+#[test]
+fn memory20_spare_cap_and_reuse() {
+    let mut s=Spare::new();
+    assert_eq!(s.give(1,4,64,8),None);
+    assert_eq!(s.give(2,4,64,8),None);
+    assert_eq!(s.give(3,4,64,8),Some(3));
+    assert_eq!(s.take(4),Some(2));
+    assert_eq!(s.bytes,4);
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -3046,10 +3085,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let bin_cap = if crate::cardmem::tight_budget() {32<<20} else {64<<20};
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, bin_cap) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -4241,8 +4281,20 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
+}
+
+#[test]
+fn removed_fences_never_release_pending_work() {
+    let line = [None, Some((0,2)), Some((1,5))];
+    assert_eq!(landable(&line, [u64::MAX,5]), None);
+    assert_eq!(landable(&line, [2,u64::MAX]), None);
+    assert_eq!(landable(&line, [2,4]), Some(2));
+    assert_eq!(landable(&line, [2,5]), Some(3));
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -6226,7 +6278,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -7155,9 +7210,7 @@ impl Host {
                 PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
-                    for batch in batches {
-                        batch.record(list7);
-                    }
+                    crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -7227,9 +7280,57 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
+    #[cfg(test)]
+    pub(crate) fn slab_test_copy(&self, from: &ID3D12Resource, to: &ID3D12Resource, len: u64) {
+        let _guard = self.submitted.lock().unwrap();
+        assert_eq!(started(), finished(), "run this test alone");
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        retire((from.clone(), to.clone()));
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number, &mut CopyBatch::new());
+        }
+        self.copy_send(number, &[CopyUp { class: CopyClass::Object, from, to, offset: 0, at: 0, len }]);
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // SAFETY: this queue signalled its own fence after the copy.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            assert_ne!(done, u64::MAX, "device removed");
+            if done >= value {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copy timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        FINISHED.store(number, Ordering::Release);
+        bury(number);
+    }
+
+    fn flush_slab_zeros(&self, number: u64, batch: &mut CopyBatch) {
+        let zeros = crate::ownedslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        let source = crate::ownedslab::zero_source().expect("reused slots require a zero source");
+        let (_, list) = batch.open.get_or_insert_with(|| {
+            self.copy_list().unwrap_or_else(|| fail(format_args!("no list for copy slab clears")))
+        });
+        for (dst, len) in &zeros {
+            // SAFETY: the source is permanent. retire retains every
+            // destination through this submission, including abandoned copies.
+            unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+        }
+        retire(zeros);
+        // Overlapping uploads must execute in a later ExecuteCommandLists.
+        batch.flush(self, number);
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        if crate::ownedslab::zeros_waiting() { self.flush_slab_zeros(number, batch); }
         if owned.is_empty() {
             return;
         }
@@ -10584,6 +10685,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         let mut uploads = CopyBatch::new();
+        if crate::ownedslab::zeros_waiting() { self.flush_slab_zeros(this_submission, &mut uploads); }
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(),&mut uploads);
         }

@@ -651,6 +651,22 @@ pub(crate) enum Maker {
 }
 
 impl Hosted {
+    pub(crate) fn settled(&self) -> bool {
+        self.ready() && self.copied_before_any_reader() && self.queued.load(Relaxed)==0
+    }
+
+    pub(crate) fn moved_copy(shape: &Shape, texture: ID3D12Resource, bytes: u64) -> Option<Arc<Self>> {
+        let h = Self::for_handle(shape)?;
+        h.made.set(Some((texture, bytes))).ok()?;
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[h.kind].fetch_add(1, Relaxed);
+        Some(h)
+    }
+
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {

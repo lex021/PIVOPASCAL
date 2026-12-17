@@ -93,6 +93,20 @@ const OUTPUT: usize = 6;
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
+// A recorded FFX dispatch borrows raw D3D12 pointers. Keep the actual
+// allocations (including placement owners and depth twins) on the same
+// host list as the runtime. Never infer GPU completion from a frame number.
+struct DispatchHold<C, R> {
+    context: C,
+    resources: [Option<R>; 7],
+}
+
+impl<C, R> DispatchHold<C, R> {
+    fn missing(&self) -> Option<usize> {
+        REQUIRED.into_iter().chain([OUTPUT]).find(|&i| self.resources[i].is_none())
+    }
+}
+
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
@@ -166,6 +180,9 @@ pub(crate) struct Context {
 /// Since the start: contexts made and destroyed, and refused.
 static CREATED: AtomicU64 = AtomicU64::new(0);
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn active_count() -> u64 {
+    CREATED.load(Relaxed).saturating_sub(DESTROYED.load(Relaxed))
+}
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: dispatches recorded, failed, and with nothing
 /// recorded (no host list, resource or context).
@@ -348,62 +365,64 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // (The pass goes behind the mesh batch's draws.)
         state.flush_mesh_batch_for(list, crate::mesh_fallback::LAYER);
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut result = None;
-        if missing.is_empty() {
-            let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
-                };
-            }
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
-        } else {
+        let hold = Box::new(DispatchHold {
+            context: runtime.clone(),
+            resources: named.map(crate::resource::host_side),
+        });
+        if let Some(slot) = hold.missing() {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    missing = ?missing,
-                    "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
-                     motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
-                );
+                tracing::warn!(slot, "FSR: mandatory host resource unavailable, skipping dispatch before transitions");
+            }
+            return;
+        }
+        let mut d = title;
+        d.header.next = std::ptr::null_mut();
+        d.command_list = list.list.as_raw();
+        let mut moved = [None; 7];
+        for (i, slot) in hold.resources.iter().enumerate() {
+            let Some(_) = slot else { continue };
+            let needs = if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+            let from = title.resources[i].state;
+            if from & needs == 0 {
+                let (a, b) = (legacy_state(from), legacy_state(needs));
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, a, b);
+                moved[i] = Some((a, b));
+                d.resources[i].state = needs;
             }
         }
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+        for (i, resource) in d.resources.iter_mut().enumerate() {
+            let Some((copy, _)) = &hold.resources[i] else {
+                *resource = ffx::Resource::NONE;
+                continue;
+            };
+            // Preserve the shared alias resolution and list use tracking.
+            if i == OUTPUT {
+                let _ = crate::dlss::output_resource(list, named[i]);
+            } else {
+                let _ = crate::dlss::input_resource(list, named[i]);
+            }
+            *resource = ffx::resource(&copy.texture, resource.state);
         }
-        let Some(result) = result else { return };
+        let sharpness = crate::sharpen::strength();
+        d.sharpen = u8::from(sharpness > 0.0);
+        d.sharpness = sharpness;
+        let result = {
+            let mut context = hold.context.context.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: all referenced allocations are owned by hold.
+            unsafe { (api.dispatch)(&mut *context, &d.header) }
+        };
+        // A failed runtime call may already have recorded commands. The
+        // normal list reset releases this after its fence or cancellation.
+        list.hold(hold);
+        for (i, transition) in moved.into_iter().enumerate() {
+            if let Some((from, to)) = transition {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+            }
+        }
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
-        // The list's run needs the context: destroyed only after it.
-        list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
             return;
@@ -451,4 +470,41 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    #[test]
+    fn only_optional_slots_may_be_absent() {
+        for mask in 0u32..128 {
+            let hold = DispatchHold {
+                context: (),
+                resources: std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(i)),
+            };
+            assert_eq!(hold.missing().is_none(), mask & 0x47 == 0x47);
+        }
+    }
+
+    #[test]
+    fn overlapping_lists_keep_old_inputs_until_their_own_reset() {
+        let runtime = Arc::new(());
+        let old = Arc::new(());
+        let weak = Arc::downgrade(&old);
+        let ctx = Arc::downgrade(&runtime);
+        let record = |input: Arc<()>| -> Box<dyn std::any::Any + Send> {
+            Box::new(DispatchHold {
+                context: runtime.clone(),
+                resources: std::array::from_fn(|_| Some(input.clone())),
+            })
+        };
+        let first = record(old);
+        let next = record(Arc::new(()));
+        drop(runtime);
+        drop(next);
+        assert!(weak.upgrade().is_some() && ctx.upgrade().is_some());
+        drop(first);
+        assert!(weak.upgrade().is_none() && ctx.upgrade().is_none());
+    }
 }

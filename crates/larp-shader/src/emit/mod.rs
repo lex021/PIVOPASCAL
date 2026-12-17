@@ -1515,3 +1515,12 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     }
     Ok(out)
 }
+
+struct TranslatorFlags { loop_exit: bool, uniform_first_lane: bool }
+fn translator_facts() -> &'static TranslatorFlags {
+    static FLAGS: std::sync::OnceLock<TranslatorFlags> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(|| TranslatorFlags {
+        loop_exit: std::env::var("LARP_LOOP_EXIT").as_deref() == Ok("1"),
+        uniform_first_lane: std::env::var("LARP_UNIFORM_FIRST_LANE").as_deref() == Ok("1"),
+    })
+}

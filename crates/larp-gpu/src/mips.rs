@@ -1837,7 +1837,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = pressure_limit(kept_limit(f.target(), kept_cap()), crate::cardmem::pressure_level(), f.over_budget());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1915,6 +1915,7 @@ pub(crate) fn submission() {
         return;
     }
     with_mips(|m| m.store.trim());
+    compact_sparse(frame);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -3087,4 +3088,104 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }
+}
+
+// Adapted from Vodka 0.7.7. This branch uses a single registry mutex and
+// publishes through exchange(). Allocate outside the registry, then revalidate.
+mod memory20_compact {
+    use windows::Win32::Graphics::Direct3D12::*;
+    pub(super) fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+}
+static MOVED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn moved_bytes() -> u64 { MOVED_BYTES.load(Relaxed) }
+
+fn movable_copy(r: &Record, store: &Store, old: &Arc<Hosted>) -> bool {
+    r.loaded.is_none() && r.changes.is_empty() && r.shown_whole && old.settled()
+        && r.shown.as_ref().is_some_and(|(_,_,h)| Arc::ptr_eq(h,old))
+        && r.shown_name.is_none_or(|n| store.by_name.get(&n).is_some_and(|s| s.users == 1 && Arc::ptr_eq(&s.hosted,old)))
+}
+
+// Only evict cached, unused mips. In-flight references stay with their owning lists.
+fn pressure_limit(cap: u64, level: u32, over: bool) -> u64 {
+    if over || level >= 4 { 0 } else if level >= 3 { cap.min(32 << 20) }
+    else if level >= 2 { cap.min(96 << 20) } else { cap }
+}
+
+#[test]
+fn pressure_releases_cold_mips_without_raising_a_user_limit() {
+    let cap = 256 << 20;
+    assert_eq!(pressure_limit(cap, 0, false), cap);
+    assert_eq!(pressure_limit(8 << 20, 2, false), 8 << 20);
+    assert_eq!(pressure_limit(cap, 3, false), 32 << 20);
+    assert_eq!(pressure_limit(cap, 4, false), 0);
+    assert_eq!(pressure_limit(cap, 0, true), 0);
+}
+
+fn compact_sparse(frame: u64) {
+    static CURSOR: AtomicU64 = AtomicU64::new(0);
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if frame%4 != 0 || !*ENABLE.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref()!=Ok("0")) {return}
+    let Some(f)=crate::cardmem::figures().filter(|f| f.budget!=0 && f.used>crate::cardmem::compaction_threshold(*f)) else {return};
+    let Some([_,pooled,_,used])=crate::texheap::block_usage() else {return};
+    if !crate::texheap::compaction_wanted(pooled,used,crate::texheap::block(),f.used>crate::cardmem::compaction_threshold(f)){return}
+    let Some((ids,free))=crate::texheap::sparse(500,64) else {return};
+    if free==0 || ids.is_empty(){return}
+    // Bound the scan and copy volume. Never invalidate a loaded/readback
+    // texture or publish only one member of a shared group.
+    let candidate=with_mips(|m| {
+        let n=m.slots.len();
+        if n==0 {return None}
+        let start=CURSOR.load(Relaxed) as usize % n;
+        for i in 0..n.min(256) {
+            let at=(start+i)%n;
+            let slot=&m.slots[at];
+            let Some(r)=&slot.record else {continue};
+            let Some((_,shape,h))=&r.shown else {continue};
+            if !movable_copy(r,&m.store,h) || h.bytes().unwrap_or(u64::MAX)>4<<20 {continue}
+            let Some(count)=memory20_compact::single_plane_subresources(h.desc()) else {continue};
+            if count==0 || !h.made().and_then(crate::texheap::heap_of).is_some_and(|id| ids.contains(&id)){continue}
+            CURSOR.store((at+1) as u64,Relaxed);
+            return Some((handle_of(at as u32,slot.generation),shape.clone(),h.clone(),count))
+        }
+        CURSOR.store((start+256) as u64,Relaxed);
+        None
+    });
+    let Some((handle,shape,old,count))=candidate else {return};
+    let (Some(host),Some(src))=(crate::host::host(),old.made()) else {return};
+    let Some((texture,bytes))=crate::texheap::relocate(host,src) else {return};
+    let Some(new)=Hosted::moved_copy(&shape,texture,bytes) else {return};
+    with_mips(|m| {
+        let Ok(r)=record_in(&mut m.slots,handle) else {return};
+        if !movable_copy(r,&m.store,&old) {return}
+        let Some((first,current,_))=&r.shown else {return};
+        if !Arc::ptr_eq(current,&shape) {return}
+        let first=*first;
+        let ops=vec![Op::Copy{from:old,into:new.clone(),subresources:(0..count).map(|i|(i,i)).collect()}];
+        exchange(handle,r,first,shape.clone(),new.clone(),ops);
+        r.shown=Some((first,shape,new.clone()));
+        if let Some(name)=r.shown_name {m.store.by_name.get_mut(&name).unwrap().hosted=new;}
+        MOVED_BYTES.fetch_add(bytes,Relaxed);
+    });
 }

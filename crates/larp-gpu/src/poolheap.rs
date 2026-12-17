@@ -478,7 +478,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             let objects = [Some(pageable)];
             let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
             // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+            if let Err(error) = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+                crate::cardmem::ALIAS_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(%error, "alias pool priority request failed");
+            }
         }
         held += desc.SizeInBytes;
         heaps.push(heap);

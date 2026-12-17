@@ -886,11 +886,23 @@ fn fill_block(context: Context, voice: &mut Voice) -> Option<u32> {
     let write = context.field(0, 27, 5) % size;
     let address = context.get(7).checked_add(write * BLOCK_BYTES as u32)?;
     let out = heap_bytes(address, BLOCK_BYTES)?;
-    for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
-        voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-        pair.copy_from_slice(&sample.to_le_bytes());
+    let (a,b) = voice.pcm.as_slices();
+    let a=&a[..a.len().min(SAMPLES_PER_BLOCK)];
+    let b=&b[..b.len().min(SAMPLES_PER_BLOCK-a.len())];
+    let count=a.len()+b.len();
+    let mut dst=&mut out[..];
+    for slice in [a,b] {
+        let n=slice.len()*2;
+        // SAFETY: PCM consists of initialized i16s; Windows x64 is little endian.
+        let bytes=unsafe {std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(),n)};
+        dst[..n].copy_from_slice(bytes);
+        dst=&mut dst[n..];
+        if cfg!(debug_assertions) || tracing::enabled!(tracing::Level::DEBUG) {
+            for sample in slice {voice.trace.peak=voice.trace.peak.max(sample.saturating_abs());}
+        }
     }
+    dst.fill(0);
+    voice.pcm.drain(..count);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     Some(advance_block(write, 1, size))
 }
