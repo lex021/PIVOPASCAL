@@ -4,6 +4,39 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[cfg(feature = "pgo-flush")]
+fn start_pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_reset_counters();
+    }
+    let _ = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        if let Some(dir) = std::env::var_os("SUBMIT_PGO_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            while !dir.join("gameplay.start").is_file() || larp_gpu::frame::current() == 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            // SAFETY: training builds link compiler-rt. Discard all pre-game counters.
+            unsafe { __llvm_profile_reset_counters() };
+            let _ = std::fs::write(dir.join("started"), b"1");
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: libclang_rt.profile is linked when built with -Cprofile-generate.
+            let rc = unsafe { __llvm_profile_write_file() };
+            // Each write is cumulative. Rotate only complete snapshots, so merging does
+            // not count startup once for every checkpoint, even on forced game exit.
+            if rc == 0 && let Some(file) = std::env::var_os("LLVM_PROFILE_FILE") {
+                let path = std::path::PathBuf::from(file);
+                if path.file_name().is_some_and(|s| s == "live.profraw") {
+                    let _ = std::fs::rename(&path, path.with_file_name("latest.profraw"));
+                }
+            }
+            tracing::info!(rc, "pgo: flushed llvm profile data");
+        }
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -14,6 +47,8 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     use std::sync::Arc;
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};

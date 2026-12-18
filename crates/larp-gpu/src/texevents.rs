@@ -947,11 +947,11 @@ impl Registry {
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
         self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -1170,26 +1170,35 @@ fn read_late(late: &Late, by_drain: bool) {
 
 /// Hands `late` to the texture thread, started at the first one. Without
 /// the thread the drain reads it.
+fn shard_index(address: u64, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    // SplitMix64 finalizer on the page number so aligned strides also spread
+    // across readers, while every event for a page keeps the same reader.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
+}
+
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
-            }
-        }
+    static READERS: OnceLock<Vec<std::sync::mpsc::SyncSender<Arc<Late>>>> = OnceLock::new();
+    let readers=READERS.get_or_init(|| {
+        let logical=std::thread::available_parallelism().map_or(4,|v| v.get());
+        let count=std::env::var("LARP_TEXTURE_THREADS").ok().and_then(|v|v.parse::<usize>().ok())
+            .filter(|n|(1..=8).contains(n)).unwrap_or((logical/4).clamp(1,4));
+        (0..count).filter_map(|i| {
+            let (send,recv)=std::sync::mpsc::sync_channel::<Arc<Late>>(256);
+            std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(move || {
+                crate::host::frame_thread();
+                for job in recv { read_late(&job,false); }
+            }).ok().map(|_|send)
+        }).collect()
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    // The drain owns every request too. A full or offline reader never blocks submission.
+    if let Some(tx)=readers.get(shard_index(late.address,readers.len())) {
+        let _=tx.try_send(late.clone());
     }
 }
 
@@ -1782,6 +1791,16 @@ pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
 }
 
+#[cfg(test)]
+pub(crate) fn take_test_mirror(handle: u64) -> bool {
+    with_registry(|r| r.written.remove(&handle));
+    with_queue(|q| {
+        let before = q.mirrors.len();
+        q.mirrors.retain(|&h| h != handle);
+        q.mirrors.len() != before
+    })
+}
+
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
 pub(crate) fn left(view: &View) {
@@ -2023,6 +2042,9 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record.
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2109,8 +2131,16 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) enum HoldFor {
+    Draw,
+    Write,
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    /// The published descriptor is current. Leave both made keys intact.
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2296,21 +2326,23 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
-    {
-        if for_draw {
-            add(HELD_BINDS, 1);
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
+    if HOLDING.load(Relaxed) > 0 && let Some(h) = held().get(&handle) {
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Hold::Keep;
         }
-        return Hold::Keep;
+        // A due flip or a hold for a different record still needs cleanup.
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let texture = find(r, view);
@@ -2327,7 +2359,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if !released {
                 r.show(handle, view, &texture);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2350,6 +2382,18 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        // Hosted::made is write-once. Compare the resolved words too:
+        // present may change before the forced refresh reaches this drain.
+        // An unready view still has work (including mips::needed).
+        if may_skip && class == SHOWED_SAME && !released && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
+        let new = new.clone();
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2390,8 +2434,10 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, diag))))
+    }) else {
+        return Hold::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -3960,6 +4006,46 @@ pub(crate) struct Drained {
     pub(crate) remakes: Vec<u64>,
 }
 
+fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
+    let total = first.len() + second.as_ref().map_or(0, |v| v.len());
+    if total <= 1 {
+        return;
+    }
+    if second.as_ref().is_none_or(|v| v.is_empty()) && first.is_sorted() {
+        first.dedup();
+        return;
+    }
+    if total <= 8 {
+        let mut seen = [0; 8];
+        let mut n = 0;
+        let mut unique = |h: &u64| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
+        };
+        first.retain(&mut unique);
+        if let Some(second) = second {
+            second.retain(unique);
+        }
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+    first.retain(|&h| seen.insert(h));
+    if let Some(second) = second {
+        second.retain(|&h| seen.insert(h));
+    }
+}
+fn distinct_drain_requests(mirrors: &mut Vec<u64>, remakes: &mut Vec<u64>) {
+    if remakes.is_empty() {
+        distinct_handles(mirrors, None);
+    } else {
+        distinct_handles(remakes, Some(mirrors));
+    }
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -3983,7 +4069,7 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
-    let (pending, mirrors, unbind, remakes) = loop {
+    let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
             let unread: Vec<_> = q.uploads.iter()
                 .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
@@ -4034,6 +4120,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
+    distinct_drain_requests(&mut mirrors, &mut remakes);
     Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
@@ -5269,6 +5356,23 @@ pub mod mips {
 mod filled_tests {
     use super::shown_from_levels;
     use super::{NEVER_READ, NONE_THERE};
+
+    #[test]
+    fn sharding_and_drain_identity() {
+        for n in [1,2,4,8] {
+            let mut used = vec![false;n];
+            for i in 0..1024 {
+                let a = i << 20;
+                let k=super::shard_index(a,n);
+                assert_eq!(k,super::shard_index(a+4095,n));
+                used[k]=true;
+            }
+            assert!(used.into_iter().all(|v|v));
+        }
+        let (mut mirrors,mut remakes)=(vec![1,1,2,3],vec![2,2,4]);
+        super::distinct_drain_requests(&mut mirrors,&mut remakes);
+        assert_eq!(mirrors,[1,3]);assert_eq!(remakes,[2,4]);
+    }
 
     #[test]
     fn views_start_at_the_first_level_with_bytes() {

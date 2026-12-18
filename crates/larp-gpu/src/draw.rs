@@ -411,6 +411,7 @@ pub(crate) struct State {
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
+    shadow_atlas: (u32,u32),
     /// The host list's last uses of its textures (`HostList::uses_key`)
     /// and the depth view's use when the targets were last noted as used:
     /// while both are the same they are not noted again
@@ -2831,16 +2832,19 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    valid: [u64; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        self.valid[usize::from(compute)] = 0;
+        for h in self.had[usize::from(compute)].iter_mut().skip(64) { h.kind = 0; }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
+        self.valid[usize::from(compute)] &= !1u64.checked_shl(param).unwrap_or(0);
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
@@ -2848,10 +2852,15 @@ impl Sent {
 
     #[inline]
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
+        let bit = 1u64.checked_shl(param).unwrap_or(0);
+        let mask = &mut self.valid[usize::from(compute)];
+        let invalidate = bit != 0 && *mask & bit == 0;
+        *mask |= bit;
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
             had.resize_with(param as usize + 1, Had::default);
         }
+        if invalidate { had[param as usize].kind = 0; }
         &mut had[param as usize]
     }
 
@@ -2996,6 +3005,7 @@ impl State {
             depth,
             targets_key,
             depth_state,
+            shadow_atlas,
             targets_noted,
             topology,
             topology_set,
@@ -3082,6 +3092,7 @@ impl State {
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
+        *shadow_atlas=(0,0);
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
@@ -3600,6 +3611,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.shadow_atlas=(0,0);
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
@@ -3607,6 +3619,14 @@ impl State {
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
+            if self.target_handles.is_empty() && self.targets.is_empty() && self.depth_state == DEPTH_WRITE
+                && shadow_skip::enabled() {
+                // SAFETY: this is the live resource of the DSV being bound.
+                let desc = unsafe {texture.GetDesc()};
+                if desc.DepthOrArraySize==1 && desc.Width<=u32::MAX as u64 {
+                    self.shadow_atlas=(desc.Width as u32,desc.Height);
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
@@ -6340,6 +6360,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if shadow_skip::skip(self.shadow_atlas, &self.viewports) { return; }
         // Without mesh shaders: the program as compute, its output drawn.
         let fallback = crate::pipeline::host_pipeline(self.pipeline as This).filter(|p| p.mesh_compute.is_some());
         if fallback.is_none() {
@@ -7613,7 +7634,7 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = self.put(list, heap_key, host, words, true)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -7761,6 +7782,7 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        self.promoted.staged.sync((list.id(),self.part,heap_key as u64,now.moved));
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
@@ -7826,11 +7848,37 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let mut records = [[0u64; 4]; 32];
+            let scope = (list.id(), self.part, heap_key, self.live.serial());
+            let snapshot = layout != 0 && staged_here && !cfg!(feature="diagnostics")
+                && (1..=16).contains(&built.entries.len()) && (1..=128).contains(&count)
+                && built.entries.iter().all(|e| e & tablefill::INDEX < in_heap);
+            if snapshot {
+                let batch = &mut records[..built.entries.len()];
+                crate::descriptor::read_records_table_batch(table,&built.entries,tablefill::INDEX,batch);
+                if self.promoted.snapshots.restore(built,scope,now,layout,count,batch) {
+                    tablefill::add(N::Skipped,1);
+                    return Some(());
+                }
+            }
             for i in 0..built.entries.len() {
+                if !snapshot && i % 32 == 0 {
+                    let entries = &built.entries[i..(i+32).min(built.entries.len())];
+                    if entries.iter().all(|e| e & tablefill::INDEX < in_heap) {
+                        crate::descriptor::read_records_table_batch(table, entries, tablefill::INDEX, &mut records[..entries.len()]);
+                    } else {
+                        let mut handles = [0; 32];
+                        for (dst,e) in handles.iter_mut().zip(entries) {
+                            let k = e & tablefill::INDEX;
+                            if k < in_heap { *dst = handle(k); }
+                        }
+                        crate::descriptor::read_records_handles(&handles[..entries.len()], &mut records[..entries.len()]);
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
-                let record = title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)));
+                let record = records[i % 32];
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -7869,7 +7917,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let decoded = crate::descriptor::record_from_words(record);
+                let decoded = self.promoted.records.decode(record);
                 let staged = match decoded.as_ref() {
                     Some(crate::descriptor::DecodedRecord::Staged(record))
                         if entry_kind(e) != ResourceType::Cbv || !larp_shader::emit::mesh_as_compute() => Some(record),
@@ -7890,11 +7938,12 @@ impl State {
             }
             built.owe();
             if changed {
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words, false)?;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            if snapshot { self.promoted.snapshots.remember(built,scope); }
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -7937,7 +7986,7 @@ impl State {
             }
             built.owe();
             if changed {
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                let Some(place) = self.put(list, heap_key, host, &built.words, false) else {
                     built.made = false;
                     return None;
                 };
@@ -8113,7 +8162,7 @@ impl State {
             return Some(Lasts::List);
         }
         if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
+            && let Some(q) = self.promoted.staged.quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
         {
@@ -8247,11 +8296,20 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
+        flat: bool,
     ) -> Option<(usize, u64)> {
+        let scope = (list.id(), self.part, heap_key, self.live.serial());
+        let cacheable = !cfg!(feature="diagnostics") && (1..=128).contains(&words.len());
+        let cache = if flat {&self.promoted.flat} else {&self.promoted.transient};
+        if cacheable && let Some(place) = cache.get(scope, words) { return Some(place); }
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        if cacheable {
+            let cache = if flat {&mut self.promoted.flat} else {&mut self.promoted.transient};
+            cache.put(scope, words, (chunk, offset));
+        }
         Some((chunk, offset))
     }
 
@@ -8344,7 +8402,7 @@ impl State {
         // nothing to make readable now: the stage does not read it).
         if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = self.promoted.staged.quick(r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -8506,7 +8564,12 @@ impl State {
                     let index = self.single_range(heap_key, host, if rows { 2 } else { 1 })?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, len);
+                    if cfg!(feature="diagnostics") {
+                        host.raw_at(index, &buffer, offset, len);
+                    } else {
+                        list.keep(&buffer);
+                        host.raw_at_fast(index, &buffer, offset, len);
+                    }
                     if rows {
                         host.rows_at(index + 1, &buffer, offset, len);
                     }
@@ -9127,6 +9190,7 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH && shadow_skip::skip(self.shadow_atlas, &self.viewports) { return true; }
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -10490,9 +10554,14 @@ struct StageKey {
 }
 type StageValue=(D3D12_GPU_DESCRIPTOR_HANDLE,[(u8,u32);4]);
 impl Default for StageMemo {
-    fn default() -> Self { Self { sets: Vec::new(), occupied: 0, recent: 0, tags: [[0;2];64] } }
+    fn default() -> Self { Self { snapshots: Default::default(), staged:Default::default(), transient:Default::default(), flat:Default::default(), records:Default::default(), sets: Vec::new(), occupied: 0, recent: 0, tags: [[0;2];64] } }
 }
 struct StageMemo {
+    snapshots: recording_cache::TransientTableCache,
+    staged: StagedMemo,
+    transient: WordCache,
+    flat: WordCache,
+    records: BundleRecordCache,
     sets:Vec<[Option<(StageKey,StageValue)>;2]>,
     occupied: u64,
     recent: u64,
@@ -10500,7 +10569,7 @@ struct StageMemo {
     tags: [[u16; 2]; 64],
 }
 impl StageMemo {
-    fn reset(&mut self) { self.occupied = 0; }
+    fn reset(&mut self) { self.occupied = 0; self.snapshots.clear(); self.staged.scope=None; self.transient.clear(); self.flat.clear(); }
     #[inline]
     fn address(k: &StageKey) -> (usize, u16) {
         let v = (k.plan as u64).rotate_left(21) ^ k.pipeline as u64 ^ k.input[0].2;
@@ -10562,3 +10631,22 @@ fn promoted_epochs(){
     m.reset();
     assert!(m.get(&k).is_none());
 }
+
+#[path="recording_cache.rs"]
+mod recording_cache;
+use recording_cache::{StagedMemo,WordCache,BundleRecordCache};
+
+#[test]
+fn sent_mask_reset_isolated() {
+    let mut sent=Sent::default();
+    for p in [0,63,64] {for c in [false,true] { sent.at(c,p).kind=7; }}
+    sent.forget(true,63);
+    assert_eq!(sent.at(true,63).kind,0);
+    sent.begin(false);
+    for p in [0,63,64] {assert_eq!(sent.at(false,p).kind,0);}
+    assert_eq!(sent.at(true,0).kind,7);
+    assert_eq!(sent.at(true,64).kind,7);
+}
+
+#[path="shadow_skip.rs"]
+mod shadow_skip;

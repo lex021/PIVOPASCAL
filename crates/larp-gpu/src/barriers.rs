@@ -1598,7 +1598,12 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
 pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
     // Preserve local async compute sanitization and original group order.
     if crate::queues::async_compute() && unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        for batch in batches { record(list, &batch.globals, &batch.textures); }
+        let clean: Vec<Batch> = batches.iter().map(|b| Batch {
+            globals: b.globals.iter().map(sanitize_compute_global).collect(),
+            textures: b.textures.iter().map(sanitize_compute_texture).collect(),
+            prefix: b.prefix,
+        }).collect();
+        coalesce_batches(&clean, coalesce_list_barriers(), |batch| batch.record(list));
         return;
     }
     coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));

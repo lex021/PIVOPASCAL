@@ -1679,6 +1679,13 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_fast(index, buffer, offset, len);
+        self.keep_shown(index, buffer);
+    }
+
+    /// The caller must pin the resource on the recording or in the slot.
+    #[inline]
+    pub(crate) fn raw_at_fast(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1696,7 +1703,6 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1808,10 +1814,10 @@ impl HostHeap {
     /// again, changed or not (`super::remake`), as `by` makes it: as
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
-    pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+    pub(super) fn remake(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, batch);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -1825,7 +1831,7 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1843,7 +1849,7 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, batch: Option<&mut RemakeBatch>) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2026,7 +2032,17 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                use crate::texevents::HoldFor;
+                let reason = match (by, batch.as_ref()) {
+                    (By::Drain, Some(batch)) => HoldFor::Drain {
+                        same_key: made.get() == key,
+                        force_level_refresh: batch.force_level_refresh,
+                    },
+                    (By::Draw, _) => HoldFor::Draw,
+                    _ => HoldFor::Write,
+                };
+                match crate::texevents::hold(handle, key, &view, reason) {
+                    crate::texevents::Hold::Unchanged => return Some(view),
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -2130,7 +2146,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), batch.and_then(|b| b.cache.as_mut()));
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -2683,7 +2699,7 @@ fn buffer_view_ok(
 /// view with no element inside keeps its count (and is refused).
 /// Bytes a typed buffer view reaches past the last element the title gave
 /// it, within its host copy ([`elements_inside`] still bounds it there; owned
-/// copies are whole 64 KiB; larp #5522 — fixes stale fog/cloud tiles in open sky).
+/// copies are whole 64 KiB; larp #5522 fixes stale fog/cloud tiles in open sky).
 const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
@@ -3672,7 +3688,93 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), None)
+}
+
+/// [`make_event`] of what the registry had for the view when it was read
+/// (`crate::texevents` `lookup`; a title slot's making: what
+/// `crate::texevents::hold` judged).
+const BATCH_SRVS: u32 = 256;
+
+type SrvKey = (usize, [u32; 10]);
+
+struct CachedSrv {
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shape: u8,
+    // Pin the write-once resource so its raw address cannot be recycled.
+    _owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[derive(Default)]
+struct SrvCache {
+    scratch: std::cell::OnceCell<Option<ViewShadow>>,
+    entries: crate::host::FastMap<SrvKey, CachedSrv>,
+}
+
+thread_local! {
+    static SPARE_SRVS: std::cell::Cell<SrvCache> = std::cell::Cell::default();
+}
+
+pub(super) struct RemakeBatch {
+    force_level_refresh: bool,
+    cache: Option<SrvCache>,
+}
+
+impl RemakeBatch {
+    pub(super) fn new(force_level_refresh: bool, count: usize) -> Self {
+        Self {
+            force_level_refresh,
+            cache: (count > 1).then(|| SPARE_SRVS.try_with(std::cell::Cell::take).unwrap_or_default()),
+        }
+    }
+}
+
+impl Drop for RemakeBatch {
+    fn drop(&mut self) {
+        if let Some(mut cache) = self.cache.take() {
+            cache.entries.clear();
+            let _ = SPARE_SRVS.try_with(|spare| spare.set(cache));
+        }
+    }
+}
+
+struct ViewShadow {
+    _heap: ID3D12DescriptorHeap,
+    base: D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: usize,
+}
+fn srv_scratch(device: &ID3D12Device) -> Option<ViewShadow> {
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: CPU-only heap owned for the lifetime of the cache.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type:kind, NumDescriptors:BATCH_SRVS,Flags:D3D12_DESCRIPTOR_HEAP_FLAG_NONE,NodeMask:0,
+        }).ok()?;
+        Some(ViewShadow {base:heap.GetCPUDescriptorHandleForHeapStart(),step:device.GetDescriptorHandleIncrementSize(kind) as usize,_heap:heap})
+    }
+}
+fn write_batch_srv<T: Send+Sync+'static>(
+    entries: &mut crate::host::FastMap<SrvKey, CachedSrv>,
+    key: SrvKey,
+    owner: &std::sync::Arc<T>,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    scratch: impl FnOnce(u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<u8>,
+    copy: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, bool),
+) -> Option<u8> {
+    let next = entries.len() as u32;
+    let (cached, hit) = match entries.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => (e.into_mut(), true),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let Some(cpu) = (next < BATCH_SRVS).then(|| scratch(next)).flatten() else {
+                return create(dst);
+            };
+            let shape = create(cpu)?;
+            (e.insert(CachedSrv { cpu, shape, _owner: owner.clone() }), false)
+        }
+    };
+    copy(dst, cached.cpu, hit);
+    Some(cached.shape)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -3681,6 +3783,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    cache: Option<&mut SrvCache>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -3712,7 +3815,21 @@ fn make_event_found(
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    let create = |dst| {
+        // SAFETY: descriptor and texture were checked above.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), dst) };
+        Some(0u8)
+    };
+    if let Some(cache)=cache {
+        let scratch=&cache.scratch;
+        write_batch_srv(&mut cache.entries,(std::sync::Arc::as_ptr(&hosted) as usize,words),&hosted,at,
+            |i| {
+                let h=scratch.get_or_init(||srv_scratch(&host.device)).as_ref()?;
+                Some(D3D12_CPU_DESCRIPTOR_HANDLE{ptr:h.base.ptr+h.step*i as usize})
+            },create,|dst,src,_| unsafe {
+                host.device.CopyDescriptorsSimple(1,dst,src,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            })?;
+    } else { create(at)?; }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
@@ -4306,6 +4423,83 @@ mod tests {
         assert_eq!(s.take(4), Some(126));
         assert_eq!(s.take(4), Some(2));
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn remake_batch_dedups_identical_tex_desc_srvs() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        let owner = std::sync::Arc::new(());
+        let mut batch = RemakeBatch::new(true, 10);
+        let entries = &mut batch.cache.as_mut().unwrap().entries;
+        let cpu = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        let words = [28, 5, 5768, 0, 1, 4, 0, 2, 0, 0];
+        let key = (17, words);
+        // Mock D3D12 storage with disjoint title and private CPU ranges.
+        let slots = [const { Cell::new(None) }; 64];
+        let creates = Cell::new(0);
+        let hits = Cell::new(0);
+        let mut write = |dst, key| {
+            write_batch_srv(
+                entries, key, &owner, cpu(dst), |i| Some(cpu(32 + i as usize)),
+                |at| {
+                    creates.set(creates.get() + 1);
+                    slots[at.ptr].set(Some(key));
+                    Some(5)
+                },
+                |dst, src, hit| {
+                    assert!(src.ptr >= 32);
+                    hits.set(hits.get() + usize::from(hit));
+                    slots[dst.ptr].set(slots[src.ptr].get());
+                },
+            )
+        };
+        for i in 0..10 {
+            assert_eq!(write(i, key), Some(5));
+            assert_eq!(slots[i].get(), Some(key));
+        }
+        assert_eq!((creates.get(), hits.get()), (1, 9));
+        // Simulate a translator replacing the first destination, followed
+        // by duplicate handles and a change of resource or any SRV word.
+        slots[0].set(None);
+        assert_eq!(write(1, key), Some(5));
+        assert_eq!(slots[1].get(), Some(key));
+        assert_eq!(write(0, (18, words)), Some(5));
+        for i in 0..10 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert_eq!(write(0, (17, changed)), Some(5));
+            assert_eq!(slots[0].get(), Some((17, changed)));
+        }
+        assert_eq!(write(0, key), Some(5));
+        assert_eq!(slots[0].get(), Some(key));
+        assert_eq!(creates.get(), 12);
+        assert_eq!(Arc::strong_count(&owner), 13);
+        drop(batch);
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(RemakeBatch::new(false, 10).cache.as_ref().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn batch_srv_refusal_and_scratch_failure_do_not_seed_the_cache() {
+        let mut entries = crate::host::FastMap::default();
+        let owner = std::sync::Arc::new(());
+        let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1 };
+        let scratch = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 2 };
+        for target in [Some(scratch), None] {
+            let shape = write_batch_srv(
+                &mut entries, (17, [0; 10]), &owner, dst,
+                |_| target,
+                |at| {
+                    assert_eq!(at, target.unwrap_or(dst));
+                    (at == dst).then_some(4)
+                },
+                |_, _, _| panic!("invalid scratch copy"),
+            );
+            assert_eq!(shape, target.is_none().then_some(4));
+            assert!(entries.is_empty());
+        }
     }
 
     #[test]

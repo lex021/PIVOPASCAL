@@ -557,7 +557,64 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 
 #[cfg(test)]
 mod copy_span_tests {
-    use super::copy_spans;
+    use super::{copy_spans, CopyBatch, CopyClass, copy_stream};
+    #[test]
+    fn copy_batch_opens_once_per_nonempty_phase_and_unions_tile_waits() {
+        let mut batch = CopyBatch::new();
+        let opens = std::cell::Cell::new(0);
+        let record = |batch: &mut CopyBatch<Vec<(usize, u64, u64, u64)>>, class: CopyClass, tiled, spans: &[(u64, u64)]| {
+            batch.record_with(
+                spans.len(),
+                |i| copy_stream::Upload {
+                    to: class as usize,
+                    from: i + 10,
+                    at: spans[i].0,
+                    offset: 0,
+                    len: spans[i].1,
+                    class: class as usize,
+                },
+                tiled,
+                || {
+                    opens.set(opens.get() + 1);
+                    Vec::new()
+                },
+                |list, i, at, offset, len| {
+                    list.push((i, at, offset, len));
+                    class
+                },
+            );
+        };
+        record(&mut batch, CopyClass::Pieces, true, &[]);
+        record(&mut batch, CopyClass::Taken, true, &[(0, 0)]);
+        batch.flush_with(|_, _, _| panic!("empty batch"));
+        assert_eq!(opens.get(), 0);
+        record(&mut batch, CopyClass::Heap, false, &[(0, 12), (4, 4)]);
+        assert!(!batch.needs_tiles_wait);
+        record(&mut batch, CopyClass::Pieces, true, &[(0, 6)]);
+        record(&mut batch, CopyClass::Object, true, &[(0, 5)]);
+        record(&mut batch, CopyClass::Taken, false, &[(0, 7)]);
+        record(&mut batch, CopyClass::Tables, false, &[(0, 9)]);
+        assert_eq!(opens.get(), 1);
+        let mut sends = 0;
+        batch.flush_with(|list, wait, counts| {
+            assert!(wait);
+            assert_eq!(list.len(), 7);
+            assert_eq!(&list[..3], &[(0, 0, 0, 4), (1, 4, 0, 4), (0, 8, 8, 4)]);
+            assert_eq!(counts, [3, 12, 1, 5, 1, 7, 1, 6, 1, 9]);
+            sends += 1;
+        });
+        batch.flush_with(|_, _, _| panic!("phase already flushed"));
+        record(&mut batch, CopyClass::Heap, false, &[(2, 9)]);
+        batch.flush_with(|list, wait, counts| {
+            assert!(!wait);
+            assert_eq!(list, [(0, 2, 0, 9)]);
+            assert_eq!(counts, [1, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+            sends += 1;
+        });
+        assert_eq!((opens.get(), sends), (2, 2));
+    }
+
+
 
     #[test]
     fn batches_match_uploads_applied_in_order() {
@@ -3345,11 +3402,7 @@ struct HeapScatter {
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
 
 fn heap_scatter_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
+    crate::heapfeed::heap_scatter_enabled()
 }
 
 impl HeapScatter {
@@ -6787,7 +6840,7 @@ struct PreludeSends {
     lists: Vec<Option<ID3D12CommandList>>,
     /// Loaded mip handles whose upload was deferred in `lists`; notified via
     /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
-    mips_sent: Vec<u64>,
+    mips_sent: u64,
     heap_scatter: Option<&'static HeapScatter>,
 }
 
@@ -6804,9 +6857,7 @@ impl PreludeSends {
         if let Some(scatter) = self.heap_scatter.take() {
             scatter.signal(host);
         }
-        for handle in self.mips_sent.drain(..) {
-            crate::mips::sent(handle);
-        }
+        crate::mips::sent(std::mem::take(&mut self.mips_sent));
     }
 
     fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
@@ -7442,33 +7493,45 @@ impl Host {
     /// Drains the fed heap during preparation and again before recording the
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
-    fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+    fn heap_send(
+        &self,
+        number: u64,
+        mut prelude: Option<&mut PreludeSends>,
+        batch: &mut CopyBatch,
+    ) {
         crate::heapfeed::send(number, |copies| {
             if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
-            if let Some(batch) = prelude
-                && batch.heap_scatter.is_some()
+            if let Some(sends) = prelude
+                && sends.heap_scatter.is_some()
             {
-                self.flush_prelude_sends(batch);
+                batch.flush(self, number);
+                self.flush_prelude_sends(sends);
             }
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
             }
-            self.copy_send(number, copies);
+            // Separate drains can overwrite the same bytes. Preserve their
+            // execution boundary and share the final signal.
+            if batch.counts[2 * CopyClass::Heap as usize] != 0 {
+                batch.flush(self, number);
+            }
+            batch.record(self, copies, false);
         });
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
-    /// groups them by upload buffer for the compute shader. Unsupported
-    /// ranges and unavailable GPU resources use the regular copy queue.
+    /// groups them by upload buffer for the compute shader on coalesced
+    /// graphics submissions. Async-compute submissions (no prelude),
+    /// unsupported ranges and unavailable GPU resources use the copy queue.
     fn heap_scatter_send(
         &self,
         number: u64,
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        if copies.len() < 16 || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
@@ -7483,6 +7546,7 @@ impl Host {
             return false;
         }
         let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
+            crate::heapfeed::note_heap_scatter_failed();
             return false;
         };
         let _zone = larp_tracy::zone!("heap scatter upload");
@@ -7749,15 +7813,14 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
-        self.copies_behind_tiles();
-        self.copy_send(number, &copies);
+        batch.record(self, &copies, true);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -7907,13 +7970,8 @@ impl Host {
                 retire(buffer);
             }
         }
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
-        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.mirrors,crate::descriptor::host::By::Drain,false);
+        crate::descriptor::remake_batch(&drained.remakes,crate::descriptor::host::By::Drain,true);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -7935,7 +7993,7 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let (ops,mip_serial) = crate::mips::take();
         if ops.is_empty() {
             return;
         }
@@ -8171,12 +8229,10 @@ impl Host {
             // A loaded handle's upload is on the queue ahead of anything
             // sent from here on (`crate::mips::level_image`). When coalesced,
             // notify once `ExecuteCommandLists` has submitted the batch.
-            if let Some(batch) = coalesce.as_deref_mut() {
-                batch.mips_sent.push(*handle);
-            } else {
-                crate::mips::sent(*handle);
-            }
         }
+        if let Some(batch) = coalesce.as_deref_mut() {
+            batch.mips_sent=batch.mips_sent.max(mip_serial);
+        } else {crate::mips::sent(mip_serial);}
         if ahead {
             self.card_sent(crate::queues::GRAPHICS);
         } else {
@@ -8192,9 +8248,7 @@ impl Host {
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain, true);
         }
     }
 
@@ -10404,9 +10458,11 @@ impl Host {
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
-        if crate::heapfeed::queued() {
+        let mut uploads = CopyBatch::new();
+        if crate::heapfeed::queued() && !(prelude_sends.is_some() && heap_scatter_on()) {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            self.heap_send(this_submission, prelude_sends.as_mut(), &mut uploads);
+            uploads.flush(self, this_submission);
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
@@ -10636,7 +10692,7 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
+        self.pieces_send(&mut uploads);
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -10684,7 +10740,6 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        let mut uploads = CopyBatch::new();
         if crate::ownedslab::zeros_waiting() { self.flush_slab_zeros(this_submission, &mut uploads); }
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(),&mut uploads);
@@ -10692,8 +10747,7 @@ impl Host {
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
-            uploads.flush(self,this_submission);
-            self.heap_send(this_submission, prelude_sends.as_mut());
+            self.heap_send(this_submission, prelude_sends.as_mut(), &mut uploads);
         }
         self.tables_send(this_submission, runs,&mut uploads);
         uploads.flush(self,this_submission);

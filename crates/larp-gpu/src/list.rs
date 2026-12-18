@@ -116,6 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
+    lazy_back: bool,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -655,13 +656,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.detach_host() else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -718,6 +716,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// then, holding nothing (it is not run): what its first submission ran is
 /// not run again, but its pipeline syncs are ([`crate::host::Host`]'s
 /// submission).
+impl List {
+    fn detach_host(&mut self) -> Option<crate::host::HostList> {
+        // Thin recordings are single-use. Only a repeated submit needs a closed spare.
+        if self.lazy_back {
+            if self.taken.load(std::sync::atomic::Ordering::Relaxed) { return spare_list(); }
+            return self.host.take();
+        }
+        self.host.replace(spare_list()?)
+    }
+}
+
 fn taking(list: &List, host: &crate::host::HostList) {
     use std::sync::atomic::Ordering::Relaxed;
     let again = list.taken.swap(true, Relaxed);
@@ -750,13 +759,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(places.clone());
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.detach_host() else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -891,6 +897,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        lazy_back: made == Made::Back,
         host: match made {
             Made::Title => crate::host::host().and_then(|h| match h.new_list_for(kind == 2) {
                 Ok(list) => Some(list),

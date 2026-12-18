@@ -328,11 +328,20 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
-    with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+    with_host_or_pending(handle, |host, index| host.remake(index, handle, by, None));
 }
 
-/// The title address of the top level that the structure view at `handle`
-/// names, if a shader-visible heap holds one there.
+/// Pin only a materialized host heap between slots. A placement can be
+/// reused after destruction, so check the registry generation on every hit.
+pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
+    if handles.is_empty() {return;}
+    let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
+    for &handle in handles {
+        // This fork owns heaps inline. Resolve via the generation-checked TLS index.
+        with_host_or_pending(handle, |host,index| host.remake(index,handle,by,Some(&mut batch)));
+    }
+}
+
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
     shader_slot(handle)?;
     view(handle).as_ref().and_then(structure_address)
@@ -1294,7 +1303,7 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
@@ -1302,7 +1311,8 @@ const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1756,11 +1766,15 @@ fn event_record(handle: u64, view: View) {
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
     crate::tablefill::will_write(handle, 1);
-    apart_from_makings(handle, || {
+    let in_shader_heap = apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    // Visibility is fixed at heap creation. A CPU record copied into a
+    // shader heap is mirrored by the copy at its destination.
+    if in_shader_heap {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -1769,24 +1783,22 @@ fn event_record(handle: u64, view: View) {
 /// lock its making replays the slots written by then under ([`Heap::host`]).
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
-fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+/// Returns whether the slot belongs to a shader-visible heap, including
+/// one still waiting for its first bind.
+fn apart_from_makings(handle: u64, f: impl FnOnce()) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
-        return f();
+        f();
+        return false;
     };
-    if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
-    }
-    let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = heap.host.get().is_none().then(|| heap.pending.lock().unwrap_or_else(|e| e.into_inner()));
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(index, f)
+            host.apart(index, f);
         }
         _ => f(),
     }
+    true
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -2152,6 +2164,29 @@ mod placed_view_tests {
     }
 
     #[test]
+    fn non_shader_slot_does_not_enqueue_mirror() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 1]);
+        let view = View::Placed(false, resource, desc);
+        event_record(handle, view.clone());
+        assert_eq!(slot[0], VIEW_TAG);
+        assert!(!crate::texevents::take_test_mirror(handle));
+
+        let mut heap = test_view_heap();
+        heap.start = handle;
+        heap.desc.count = 1;
+        let at = std::ptr::from_ref(&*heap) as usize;
+        SHADER_HEAPS.change(|ranges| ranges.push((handle, heap.end(), at)));
+        event_record(handle, view);
+        assert!(crate::texevents::take_test_mirror(handle));
+        remake_batch(&[handle], host::By::Drain, false);
+        assert_eq!(*heap.pending.lock().unwrap(), [0]);
+    }
+
+    #[test]
     fn ownerless_entries_reuse_slots_with_a_new_generation() {
         let mut views = Views {
             list: Default::default(),
@@ -2182,4 +2217,86 @@ pub(crate) fn host_gpu_handle(
     let (heap, index) = shader_slot(handle)?;
     let host = heap.host.get()?.as_ref()?;
     Some(host.gpu_handle(index))
+}
+
+pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: u32, out: &mut [[u64; 4]]) {
+    assert_eq!(entries.len(), out.len());
+    if table == 0 {
+        out.fill([0; 4]);
+        return;
+    }
+    read_records_batch(
+        entries,
+        out,
+        |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
+        read_words::<8>,
+    );
+}
+
+/// Nonzero handles must name live 32-byte view slots. Use zero for entries
+/// outside the heap, which have no record.
+#[inline]
+pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
+    assert_eq!(handles.len(), out.len());
+    read_records_batch(handles, out, |&handle| handle, read_words::<8>);
+}
+
+/// Share one acquire fence across up to 32 independent snapshots. As in
+/// `read_striped`, each record is coherent, not necessarily from one instant
+/// across the table. Keep the load injectable for atomic writer-race tests.
+#[inline]
+fn read_records_batch<T>(
+    entries: &[T],
+    out: &mut [[u64; 4]],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u32; 8],
+) {
+    use std::sync::atomic::Ordering;
+    const CHUNK: usize = 32;
+    debug_assert_eq!(entries.len(), out.len());
+    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
+        let batch = &mut pending[..entries.len()];
+        for (slot, entry) in batch.iter_mut().zip(entries) {
+            let handle = handle_of(entry);
+            let counter = stripe(handle);
+            *slot = (handle, counter, counter.load(Ordering::Acquire));
+        }
+        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
+            if handle == 0 || handle > u64::MAX - 31 {
+                *words = [0; 4];
+            } else if before & (STRIPE_DONE - 1) == 0 {
+                // SAFETY: eight u32s and four u64s have identical size and validity.
+                *words = unsafe { std::mem::transmute(read(handle)) };
+            }
+        }
+        // Pair with writing()'s release fence before validating every counter.
+        std::sync::atomic::fence(Ordering::Acquire);
+        for (&(handle, counter, before), words) in batch.iter().zip(out) {
+            if (before & (STRIPE_DONE - 1) != 0 || counter.load(Ordering::Relaxed) != before)
+                && handle != 0
+                && handle <= u64::MAX - 31
+            {
+                // Reuse the single-record reader's spin, yield and park policy.
+                // SAFETY: same array conversion as above.
+                *words = unsafe { std::mem::transmute(read_record::<8>(handle)) };
+            }
+        }
+    }
+}
+
+impl Record { pub(crate) fn plain_generation(&self) -> bool { self.generation >> KIND_SHIFT == 0 } }
+
+#[test]
+fn batch_matches_single_across_chunks() {
+    let table:Vec<[u64;4]>=(0..67).map(|i| [i,1,2,3]).collect();
+    let address=table.as_ptr() as u64;
+    let entries:Vec<u32>=(0..67).map(|i| 0x80000000 | ((i*11)%67)).collect();
+    let mut results=vec![[0u64;4];67];
+    read_records_table_batch(address,&entries,0xff,&mut results);
+    for (&entry,&record) in entries.iter().zip(&results) {
+        assert_eq!(record,record_words(address+32*u64::from(entry & 0xff)));
+    }
+    read_records_handles(&[0,u64::MAX,address],&mut results[..3]);
+    assert_eq!(&results[..3],&[[0;4],[0;4],table[0]]);
 }

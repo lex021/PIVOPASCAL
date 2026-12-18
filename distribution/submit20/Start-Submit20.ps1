@@ -16,7 +16,7 @@ function Resolve-GameFile([string]$InputPath) {
 foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','bindings.ini','shader-replace\no-rt') {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) { throw "Missing $name. Extract the complete ZIP." }
 }
-Write-Host 'PIVOPASCAL  v0.4.0  |  Submit20 Enhanced Performance  |  GTX 10' -ForegroundColor Magenta
+Write-Host 'PIVOPASCAL  v0.5.0  |  Submit20-22  |  GTX 10' -ForegroundColor Magenta
 $game = Resolve-GameFile $GamePath
 while (!$game) {
     if ($CheckOnly) { throw 'Invalid game path' }
@@ -26,7 +26,8 @@ while (!$game) {
     $game = Resolve-GameFile $answer
     if (!$game) { Write-Host 'game_scarlett_master.exe ?' -ForegroundColor Yellow }
 }
-if ($CheckOnly) { Write-Host 'OK'; exit 0 }
+$shadowSkip = if ($env:LARP_SKIP_SHADOW_MESH -eq 'far') { 'far' } else { 'off' }
+if ($CheckOnly) { Write-Host "OK | Skip shadow mesh $shadowSkip"; exit 0 }
 if (Get-Process -Name vodka,larp -ErrorAction SilentlyContinue) { throw 'Close the running game first.' }
 $profile = Join-Path $PSScriptRoot 'data\7952987A'
 [void][IO.Directory]::CreateDirectory($profile)
@@ -44,6 +45,9 @@ $env:LARP_SHADER_REPLACE = Join-Path $PSScriptRoot 'shader-replace'
 $env:LARP_FSR_PATH = Join-Path $PSScriptRoot 'fsr'
 $env:LARP_RESOLUTION = '1920x1080'
 $env:LARP_LOG = 'off'
+$env:LARP_SKIP_SHADOW_MESH = $shadowSkip
+$env:LARP_HEAP_SCATTER = '1'
+$env:LARP_DSTORAGE_STORE_ZLIB = '1'
 $env:LARP_SUBMIT_AHEAD = '1'
 $env:LARP_EARLY_DEPTH_RECOVER = '1'
 $env:LARP_DYNAMIC_LPT = 'dynamic'

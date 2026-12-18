@@ -187,6 +187,8 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    retained: Retained,
+    has_work: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -200,6 +202,72 @@ impl Drop for Front {
     }
 }
 
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index. Pins move to Inner at each handover and
+/// cannot be released while the front is still open. Never evict a key:
+/// a collision or overflow must not acquire a second pin.
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
+    }
+}
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        // Capture, quad counters and CBV writer tracking run at translation
+        // under diagnostics. ROOT_VIEW already took its size on the front.
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
 impl Front {
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
@@ -210,7 +278,7 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if addr == self.last_ref || !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
@@ -229,6 +297,8 @@ impl Front {
         }
         self.words.clear();
         self.last_ref = 0;
+        self.retained.clear();
+        self.has_work = false;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -252,6 +322,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         // Stable class for the whole recording, including later chunks.
         if (op==RESET || op==Plain::SET_PIPELINE as u64) && args.first().is_some_and(|&a|a!=0)
             && let Some(r)=&self.recording && r.cost_class.load(Acquire)==0 {
@@ -269,6 +340,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -323,6 +395,20 @@ impl Front {
 
     fn close(&mut self) {
         if self.closed {
+            return;
+        }
+        if !self.has_work && !cfg!(feature="diagnostics") && !larp_tracy::ON && !crate::cardzones::times()
+            && let Some(r) = &self.recording && r.handed.load(Acquire) == 0 {
+            self.closed = true;
+            self.words.clear();
+            release_refs(std::mem::take(&mut self.refs));
+            self.retained.clear();
+            self.last_ref = 0;
+            let mut inner = held(&r.inner);
+            inner.closed = true;
+            r.done.store(true, Release);
+            drop(inner);
+            r.moved.notify_all();
             return;
         }
         self.put(CLOSE, &[]);
@@ -674,14 +760,43 @@ impl Drop for Recording {
     }
 }
 
+// Detaching a thin recording leaves the pooled shell without a D3D12 list.
+// RESET uses with_state, which cannot run until the host is present again.
+fn restore_back_host<T>(slot: &mut Option<T>, spare: impl FnOnce() -> Option<T>) -> bool {
+    if slot.is_none() {
+        *slot = spare();
+    }
+    slot.is_some()
+}
+
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    // Drop the pool lock before touching IDLE or allocating on the device.
+    let pooled = held(&BACKS).pop();
+    if let Some(back) = pooled {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+        let list = unsafe { &mut *(back as *mut List) };
+        list.kind = kind;
+        if restore_back_host(&mut list.host, super::spare_list) {
+            return back as This;
+        }
+        tracing::warn!("could not restore pooled command list, retrying with a new back");
+        // SAFETY: the pool transferred sole ownership of this Box to us.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
     }
     Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
+}
+
+#[test]
+fn recycled_back_is_ready_before_reset() {
+    let mut slot = Some(0);
+    for i in 1..=512 {
+        assert!(restore_back_host(&mut slot, || panic!("already attached")));
+        assert_eq!(slot.take(), Some(i-1));
+        assert!(restore_back_host(&mut slot, || Some(i)));
+        assert_eq!(slot, Some(i));
+    }
+    assert!(!restore_back_host(&mut None::<u32>, || None));
 }
 
 thread_local! {
@@ -1815,6 +1930,7 @@ mod upload_tests {
             newer: [0; 256],
             uploads: Default::default(),
             host: None,
+            lazy_back: false,
             state: Default::default(),
             earlier: Vec::new(),
             gate: Vec::new(),
@@ -1980,4 +2096,28 @@ fn ready_preserves_urgent_and_ties(){
     assert!(pop_ready(&mut q).unwrap().urgent.load(Acquire));
     assert_eq!(pop_ready(&mut q).unwrap().queued_words.load(Acquire),1024);
     assert!(pop_ready(&mut q).is_none());
+}
+
+#[test]
+fn recording_dedup_survives_collisions_and_reset() {
+    let mut set=Retained::default();
+    for i in 1..=64 {assert!(set.insert(i*1024));}
+    for i in 1..=64 {assert!(!set.insert(i*1024));}
+    set.clear();
+    assert!(set.insert(1024));
+}
+#[test]
+fn state_only_does_not_hide_work() {
+    assert!(is_pure_state_op(RESET));
+    for op in [BARRIER,UPLOAD,COPY_TEXTURE,TARGETS,Plain::DRAW as u64,Plain::DISPATCH as u64] {
+        assert!(!is_pure_state_op(op));
+    }
+    if !cfg!(feature="diagnostics") && !larp_tracy::ON && !crate::cardzones::times() {
+        let mut f=Front::default();
+        f.begin(0,std::ptr::null());
+        f.put(BLEND_FACTOR,&[0,0]);
+        f.close();
+        let r=f.recording.as_ref().unwrap();
+        assert!(r.done() && r.back().is_null() && r.handed.load(Acquire)==0);
+    }
 }

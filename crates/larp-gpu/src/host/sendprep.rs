@@ -55,6 +55,11 @@ fn split_max_inflight() -> u64 {
 // Queue depth is a scheduling hint only. Completion can overtake our
 // snapshot of the last signal. Avoid a fence query when the gate is off
 // or even an entirely outstanding queue would be shallow.
+fn adaptive_threshold(base: u64, pending: u64) -> u64 {
+    // At depth zero, feed the GPU earlier. Avoid splitting light lists behind busy work.
+    if pending == 0 { base } else { base.saturating_add((base / 2).saturating_mul(pending.min(4))) }
+}
+
 fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
     max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
@@ -484,14 +489,18 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let sent = host.signalled[queue].load(Acquire);
-    if !should_split(sent, split_max_inflight(), || {
+    let mut backlog = 0;
+    let limit = split_max_inflight();
+    if !should_split(sent, limit, || {
         // SAFETY: a plain query of the live host queue's fence.
-        unsafe { host.fences[queue].GetCompletedValue() }
+        let done = unsafe { host.fences[queue].GetCompletedValue() };
+        backlog = sent.saturating_sub(done);
+        done
     }) {
         add(BUSY, 1);
         return false;
     }
-    let threshold = min_weight();
+    let threshold = adaptive_threshold(min_weight(), backlog);
     if quick_weight(lists, threshold) < threshold {
         add(SMALL, 1);
         return false;
@@ -818,3 +827,10 @@ mod tests {
     }
 }
 
+
+#[test]
+fn pending_work_raises_split_cost_safely(){
+    assert_eq!(adaptive_threshold(384,0),384);
+    assert_eq!(adaptive_threshold(384,1),576);
+    assert_eq!(adaptive_threshold(u64::MAX,4),u64::MAX);
+}

@@ -509,7 +509,9 @@ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m=g.get_or_insert_with(Mips::default);
+    drain_sent(m);
+    f(m)
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -534,15 +536,49 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+struct Operations {
+    ops: Vec<Op>,
+    // Parallel to just the loaded Shows, in the same critical section.
+    // The host passes only handles back to sent(). Never reconstruct the
+    // submitted destination from a possibly newer Record::shown.
+    // One outstanding destination per live loaded handle: maintenance
+    // requires readback.on_card(shown) before another move. Free cancels
+    // an unsent destination, so slot reuse cannot grow this queue.
+    loaded: VecDeque<(u64, u64, Arc<Hosted>)>,
+    queued: u64,
+}
+
+impl Operations {
+    fn show(&mut self, handle: u64, hosted: Arc<Hosted>, loaded: bool) {
+        if loaded {
+            self.queued += 1;
+            self.loaded.push_back((self.queued, handle, hosted.clone()));
+        }
+        self.ops.push(Op::Shows { handle, hosted });
+    }
+}
+
+static OPS: Mutex<Operations> = Mutex::new(Operations {
+    ops: Vec::new(),
+    loaded: VecDeque::new(),
+    queued: 0,
+});
+
+// Host::submit serializes take through either direct execution or
+// PreludeSends::finish. These are cumulative loaded exchange counts, not
+// GPU fences. An upload queued after take belongs to a later prefix.
+
+static SENT: AtomicU64 = AtomicU64::new(0);
+static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).ops.extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+pub(crate) fn take() -> (Vec<Op>,u64) {
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    (std::mem::take(&mut q.ops), q.queued)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -684,6 +720,7 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    if slot.record.as_ref().is_some_and(|r|r.loaded.is_some()) { OPS.lock().unwrap_or_else(|e|e.into_inner()).loaded.retain(|(_,h,_)| *h!=handle); }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1665,11 +1702,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    crate::texevents::handle_shows(handle, r.key, first, shape, hosted.clone());
+    queued.ops.append(&mut ops);
+    queued.show(handle, hosted, r.loaded.is_some());
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2127,7 +2164,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                queued.ops.extend(upload);
+                queued.show(handle,hosted,true);
             }
         }
         handle
@@ -2244,7 +2282,9 @@ fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, 
             loading.sent = upload.is_none();
             loading.unsent = unsent;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+            let mut queued=OPS.lock().unwrap_or_else(|e|e.into_inner());
+            queued.ops.extend(upload);
+            queued.show(handle,hosted.clone(),true);
         }
     });
 }
@@ -2494,15 +2534,53 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire,Release}};
+fn drain_sent(m: &mut Mips) {
+    let end = SENT.load(Acquire);
+    let start = APPLIED.load(Relaxed);
+    if start == end {
+        return;
+    }
+    let ready = {
+        let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let n = q.loaded.partition_point(|&(serial, ..)| serial <= end);
+        q.loaded.drain(..n).collect::<Vec<_>>()
+    };
+    for (_, handle, hosted) in ready {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.unsent = None;
-            l.sent = true;
+            if r.shown.as_ref().is_some_and(|(_,_,current)|Arc::ptr_eq(current,&hosted)) { l.unsent=None; l.sent=true; }
         }
-    });
+    }
+    APPLIED.store(end, Relaxed);
+}
+
+fn try_drain_sent() -> bool {
+    let mut guard = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    drain_sent(guard.get_or_insert_with(Mips::default));
+    true
+}
+
+/// Publish only after ExecuteCommandLists. There is no per-submit backlog:
+/// the atomic prefix covers all earlier batches, and the worker needs at
+/// most one outstanding wake, including behind a raw maintenance lock.
+pub(crate) fn sent(end:u64) {
+    // Capture the exact operation serial at take(), even if another batch has been prepared.
+    if end==0 || SENT.fetch_max(end, Release)>=end || try_drain_sent(){return;}
+    static DRAIN: OnceLock<Option<Ahead<()>>> = OnceLock::new();
+    static WAKING: AtomicBool = AtomicBool::new(false);
+    let worker=DRAIN.get_or_init(||Ahead::start("larp-mip-sent",1,|()|{
+        WAKING.swap(false,Acquire);
+        with_mips(|_| ());
+    }));
+    if let Some(worker)=worker && !WAKING.swap(true,Release) && worker.give(())==Given::Stopped {
+        WAKING.store(false,Release);
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -3188,4 +3266,10 @@ fn compact_sparse(frame: u64) {
         if let Some(name)=r.shown_name {m.store.by_name.get_mut(&name).unwrap().hosted=new;}
         MOVED_BYTES.fetch_add(bytes,Relaxed);
     });
+}
+
+#[test]
+fn mip_try_drain_never_waits_for_writer() {
+    let _lock = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!try_drain_sent());
 }
