@@ -8,30 +8,23 @@ A Windows x64 project based on [LarpCity](https://github.com/larpcity/larp) for 
 
 ## Windows download
 
-**[Download PIVOPASCAL v0.5.0 · Submit20-22 · Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.5.0/PIVOPASCAL-v0.5.0-Windows-x64.zip)** · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.5.0/PIVOPASCAL-v0.5.0-Windows-x64.zip.sha256) · [Release notes / Инструкция на русском](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.5.0) · [Release source](https://github.com/lex021/PIVOPASCAL/tree/v0.5.0)
+**[Download PIVOPASCAL v0.6.0 · Corner FPS · Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip)** · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip.sha256) · [Release notes / Инструкция на русском](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.6.0) · [Release source](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0)
 
-1. Extract the full ZIP to a new writable folder. Keep a backup of your old `data` folder. With the game closed, copy `data/7952987A/saves` to the same location in the new folder to keep your progress.
-2. Run **Run Game Pascal.cmd** and enter your game folder or the path to `game_scarlett_master.exe`. You need your own game files. The first launch builds local caches.
-3. Press **F9** for statistics or **F10** for settings. The initial profile uses 1080p, FSR Balanced and no frame generation.
+1. Extract the ZIP to a new writable folder. Close the game and back up your previous `data` folder before transferring `data/7952987A/saves` and, optionally, `data/7952987A/settings.ini` to the same paths in the new folder.
+2. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches. The launcher uses your saved settings. New profiles start with FSR Balanced and frame generation off.
+3. Press **F9** to cycle between compact statistics, detailed statistics and a hidden panel. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG ×4 for one session. The first XeSS launch downloads and verifies the Intel SDK.
 
-> **Known issue** · Frame rate may drop sharply after roughly two hours of play. The cause is still under investigation. To collect memory reports, start the game with `.\Start-Submit20.ps1 -MemoryReport` in PowerShell.
+> **Known issue** · Frame rate may drop sharply after roughly two hours of play. The cause is still under investigation.
 
 ## Results
 
-**Submit20-22 · GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Series S**
+**Submit20-23 · Corner FPS** reduces redundant index writes and buffer transitions, compacts indices in eligible depth passes and batches compatible uploads. Detailed logging and profiling are off by default. All shadow cascades remain enabled.
 
-| Test | Observation |
-| --- | --- |
-| 1920×1080 output, FSR Balanced, frame generation off | Around **20 FPS** in selected scenes |
-| Optional `LARP_SKIP_SHADOW_MESH=far` | About **+1 FPS** in some scenes, with visible loss of distant shadows |
-
-These are gameplay observations. A full route average and 1% low are still pending. All shadow cascades remain enabled by default.
-
-Submit20-22 adds adaptive command preparation, descriptor reuse and batched texture updates. It keeps Ambient Soft and fixes a black screen seen after pipeline preparation in a development build.
+A sustained FPS improvement over Turbo has yet to be verified. For a useful comparison, use the same scene, camera and graphics settings after the cache warms up. Disable frame generation to compare game-rendered frames. [Corner test guide](https://github.com/lex021/PIVOPASCAL/blob/v0.6.0/docs/corner-pascal.md).
 
 ## Adaptive rendering
 
-The sections below describe the experimental source on this branch. For the shipped runtime, see [the v0.5.0 source](https://github.com/lex021/PIVOPASCAL/tree/v0.5.0).
+The sections below describe the experimental source on this branch. For the shipped runtime, see [the v0.6.0 source](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0).
 
 The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It groups similar workloads, tries compatible routes and switches only when the measured difference clears a margin. The renderer can choose a different winner for another shader pair, viewport or batch size.
 
