@@ -2,26 +2,36 @@
 
 # PIVOPASCAL
 
-A Windows x64 fork of [LarpCity](https://github.com/larpcity/larp) for GeForce GTX 10 series cards without hardware mesh shaders. The reference system uses a **GTX 1070 Ti 8 GB**. Other cards remain unverified.
+A Windows x64 project based on [LarpCity](https://github.com/larpcity/larp) for GeForce GTX 10 series cards without hardware mesh shaders. The reference system uses a **GTX 1070 Ti 8 GB**. Other cards remain unverified.
 
-[Windows download](#windows-download) · [Adaptive rendering](#adaptive-rendering) · [Performance](#results) · [Diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
-
-| Choose a version | What you get |
-|---|---|
-| **[Beta 1 · Windows ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip)** | Packaged runtime and interactive launcher. The easiest way to try the project. |
-| **[Adaptive · source](#quick-start)** | The current experimental branch adds GPU timing, automatic route selection, Cull First and updated lighting. These changes are not in the Beta 1 ZIP. |
+[Windows download](#windows-download) · [Performance](#results) · [Adaptive rendering](#adaptive-rendering) · [Diagnostics](#corner-diagnostics) · [Build guide](#build-from-source) · [Upstream manual](README.upstream.md)
 
 ## Windows download
 
-[Download Beta 1 for Windows x64 · 103.5 MiB](https://github.com/lex021/PIVOPASCAL/releases/download/v0.1.0-beta.1/PIVOPASCAL-v0.1.0-beta.1-Windows-x64.zip) · [Release notes and SHA-256](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.1.0-beta.1)
+**[Download PIVOPASCAL v0.5.0 · Submit20-22 · Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.5.0/PIVOPASCAL-v0.5.0-Windows-x64.zip)** · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.5.0/PIVOPASCAL-v0.5.0-Windows-x64.zip.sha256) · [Release notes / Инструкция на русском](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.5.0) · [Release source](https://github.com/lex021/PIVOPASCAL/tree/v0.5.0)
 
-1. Extract the entire Windows ZIP to a writable folder on an SSD.
-2. Double-click **Run Game Pascal.cmd**.
-3. Paste your game folder or the full path to `game_scarlett_master.exe` and press Enter.
+1. Extract the full ZIP to a new writable folder. Keep a backup of your old `data` folder. With the game closed, copy `data/7952987A/saves` to the same location in the new folder to keep your progress.
+2. Run **Run Game Pascal.cmd** and enter your game folder or the path to `game_scarlett_master.exe`. You need your own game files. The first launch builds local caches.
+3. Press **F9** for statistics or **F10** for settings. The initial profile uses 1080p, FSR Balanced and no frame generation.
 
-Supply your own compatible game files. The first run builds local shader and pipeline caches. Keep the extracted folder for subsequent runs. Press **F10** for settings.
+> **Known issue** · Frame rate may drop sharply after roughly two hours of play. The cause is still under investigation. To collect memory reports, start the game with `.\Start-Submit20.ps1 -MemoryReport` in PowerShell.
+
+## Results
+
+**Submit20-22 · GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Series S**
+
+| Test | Observation |
+| --- | --- |
+| 1920×1080 output, FSR Balanced, frame generation off | Around **20 FPS** in selected scenes |
+| Optional `LARP_SKIP_SHADOW_MESH=far` | About **+1 FPS** in some scenes, with visible loss of distant shadows |
+
+These are gameplay observations. A full route average and 1% low are still pending. All shadow cascades remain enabled by default.
+
+Submit20-22 adds adaptive command preparation, descriptor reuse and batched texture updates. It keeps Ambient Soft and fixes a black screen seen after pipeline preparation in a development build.
 
 ## Adaptive rendering
+
+The sections below describe the experimental source on this branch. For the shipped runtime, see [the v0.5.0 source](https://github.com/lex021/PIVOPASCAL/tree/v0.5.0).
 
 The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It groups similar workloads, tries compatible routes and switches only when the measured difference clears a margin. The renderer can choose a different winner for another shader pair, viewport or batch size.
 
@@ -35,21 +45,7 @@ The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It gr
 
 The chart shows one routing decision from the December 13 session. Slot 6392 is a temporary workload identifier. Those timings cover a packet of GPU commands and cannot be converted to game FPS.
 
-## Results
-
-**Adaptive · GTX 1070 Ti 8 GB · Ryzen 7 3800X · 32 GB RAM · Windows x64 · Series S**
-
-FSR 3.1.6 started with a maximum render size of **960×544** and a maximum output size of **1920×1080**. Frame generation was off. The figures below describe upscaled rendering.
-
-| Average draws per frame | Reports | Median FPS | Median frame time | P95 of report averages |
-|---|---:|---:|---:|---:|
-| 6,000–7,999 | 49 | 17.1 | 58.5 ms | 64.9 ms |
-| 8,000–9,999 | 51 | 15.2 | 65.6 ms | 72.9 ms |
-| 10,000 and up | 19 | 15.6 | 64.0 ms | 90.3 ms |
-
-These 119 reports cover intervals with at least 6,000 draws per frame in one session on December 13, 2026 through 16:53:02 UTC. Each report averages roughly five seconds. P95 describes variation between reports. Draw count alone cannot describe scene complexity. A matched comparison with Beta 1 is still pending.
-
-## What changed
+## What changed in Adaptive
 
 - **Geometry.** Cull First protects recognized depth and meshlet pipelines against intentional skips and waits for compilation. The proxy also gives an in-progress Corner build a bounded retry for compatible indirect draws.
 - **Lighting.** Gather shares cell data across 16×8 threads. The air pass reuses lighting for two adjacent slices. Reflections skip the previous image read when its blend weight is zero.
