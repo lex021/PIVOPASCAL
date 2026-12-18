@@ -48,11 +48,11 @@ pub(super) fn picture(key: &str) -> Option<(&'static str, &'static str)> {
         ),
         "frame_generation" => (
             "Генерация кадров",
-            "Добавляет промежуточные кадры. Нужен DLSS, FSR или XeSS. Для FSR доступно 2x, для XeSS на Intel Arc до 4x.",
+            "Добавляет промежуточные кадры. Нужен DLSS, FSR или XeSS. MVFG поддерживает 2x–4x. Для FSR доступно 2x, для XeSS на Intel Arc до 4x.",
         ),
         "frame_generator" => (
             "Метод генерации кадров",
-            "DLSS для RTX 40/50, FSR 2x или XeSS. Для XeSS нужны libxess_fg.dll и libxell.dll в папке xess и перезапуск.",
+            "DLSS для RTX 40/50, FSR 2x, MVFG 2x–4x по движению и глубине или XeSS. Для XeSS нужны libxess_fg.dll и libxell.dll в папке xess и перезапуск.",
         ),
         "reflex" => (
             "NVIDIA Reflex",
@@ -620,6 +620,7 @@ pub(super) fn value(raw: &str) -> String {
         "dlss" => "DLSS",
         "fsr" => "FSR",
         "xess" => "XeSS",
+        "mvfg" => "MVFG",
         "rcas" => "RCAS",
         "cas" => "CAS",
         other => other,

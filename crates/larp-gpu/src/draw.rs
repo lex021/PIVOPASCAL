@@ -171,6 +171,9 @@ static QUAD: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 #[cfg(feature = "diagnostics")]
 fn quad_count(n: impl Into<usize>, by: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     QUAD[n.into()].fetch_add(by, Ordering::Relaxed);
 }
 
@@ -475,6 +478,9 @@ pub(crate) struct State {
     mesh_batch_open: bool,
     mesh_batch_used: u64,
     mesh_batch_windows: u32,
+    /// Window states inherited by the next batch after a capacity flush.
+    /// No state is ever carried across a command-list boundary.
+    mesh_windows_before: Option<D3D12_RESOURCE_STATES>,
     /// How many times [`State::flush_replay`] put the kept state on the list: a mesh batch's
     /// flush, which sets each run's dynamic state for its draw, learns from it that the list
     /// holds what `self` holds again.
@@ -2194,6 +2200,9 @@ fn my_counter_shard() -> &'static DrawCounterShard {
 
 #[inline]
 fn inc_drawn() {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     my_counter_shard().drawn.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -2202,11 +2211,17 @@ fn inc_drawn() {
 /// counted the draw): [`drawn`] sums the shards wrapping.
 #[inline]
 fn dec_drawn() {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     my_counter_shard().drawn.fetch_sub(1, Ordering::Relaxed);
 }
 
 #[inline]
 fn inc_dispatched() {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     my_counter_shard().dispatched.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -3029,6 +3044,7 @@ impl State {
             mesh_batch_open,
             mesh_batch_used,
             mesh_batch_windows,
+            mesh_windows_before,
             set_agains: _,
             mesh_pool,
             mesh_slot_va,
@@ -3124,6 +3140,7 @@ impl State {
         *mesh_batch_open = false;
         *mesh_batch_used = 0;
         *mesh_batch_windows = 0;
+        *mesh_windows_before = None;
         *mesh_slot_va = 0;
         #[cfg(feature = "diagnostics")]
         {
@@ -4875,7 +4892,7 @@ impl State {
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
-        let started = std::time::Instant::now();
+        let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -5080,24 +5097,26 @@ impl State {
             }
         }
         pass.finish();
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
-            tracing::debug!(
-                slots = slots.len(),
-                views,
-                copies = spans.len(),
-                mb = bytes >> 20,
-                ms = started.elapsed().as_millis(),
-                "buffer views picked by index: those of the heap made ready"
-            );
+        if let Some(started) = started {
+            HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+            HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            static LOGGED: AtomicU64 = AtomicU64::new(0);
+            // The first pass and every growth of the set by half.
+            let seen = LOGGED.load(Ordering::Relaxed);
+            if u64::from(views) > seen + seen / 2 {
+                LOGGED.store(u64::from(views), Ordering::Relaxed);
+                let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+                tracing::debug!(
+                    slots = slots.len(),
+                    views,
+                    copies = spans.len(),
+                    mb = bytes >> 20,
+                    ms = started.elapsed().as_millis(),
+                    "buffer views picked by index: those of the heap made ready"
+                );
+            }
         }
         Some(gpu)
     }
@@ -6449,12 +6468,14 @@ impl State {
             // the flush.
             let run = self.mesh_batch_push(mc, offset, Some(n.min(mc.layout.groups_cap())));
             run.direct = n;
-            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Direct {
-                name: p.name.clone(),
-                x,
-                max_primitives: mc.layout.max_primitives,
-                offset,
-            });
+            if !cfg!(feature = "quiet") {
+                crate::mesh_fallback::note(crate::mesh_fallback::Trace::Direct {
+                    name: p.name.clone(),
+                    x,
+                    max_primitives: mc.layout.max_primitives,
+                    offset,
+                });
+            }
             return true;
         }
         self.mesh_slot_va = b.va;
@@ -6484,9 +6505,11 @@ impl State {
             self.input_index = None;
             crate::mesh_fallback::count(crate::mesh_fallback::INDEXED, 1);
         }
-        crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
-            "{} direct x={x} max_primitives={} drawn={drawn}", p.name, mc.layout.max_primitives
-        )));
+        if !cfg!(feature = "quiet") {
+            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
+                "{} direct x={x} max_primitives={} drawn={drawn}", p.name, mc.layout.max_primitives
+            )));
+        }
         drawn
     }
 
@@ -6547,10 +6570,10 @@ impl State {
     /// The compute bind of a batched run: the mesh program's root arguments (the title's
     /// graphics ones) with the mesh buffer's root UAV at host address `va` (in the buffer or
     /// a window). Whether it bound.
-    fn mesh_batch_bind(&mut self, list: &HostList, mc: &crate::pipeline::host::MeshCompute, va: u64) -> bool {
+    fn mesh_batch_bind(&mut self, list: &HostList, cs: &HostPipeline, va: u64) -> bool {
         self.mesh_slot_va = va;
         self.title_side_graphics = true;
-        let bound = self.bind(list, &mc.cs, true);
+        let bound = self.bind(list, cs, true);
         self.title_side_graphics = false;
         bound
     }
@@ -6601,12 +6624,19 @@ impl State {
     }
 
     /// The runs given back to the pool, forgotten.
-    fn mesh_batch_recycle(&mut self, runs: Vec<PendingMesh>) {
-        for mut run in runs {
+    fn mesh_batch_recycle(&mut self, mut runs: Vec<PendingMesh>) {
+        for mut run in runs.drain(..) {
             run.forget();
             if self.mesh_pool.len() < MESH_POOL_MOST {
                 self.mesh_pool.push(run);
             }
+        }
+        // Keep the storage as well as the entries. Never retain a list's
+        // exceptional peak allocation or replace a reentrant batch.
+        if self.mesh_batch.is_empty() && runs.capacity() <= MESH_POOL_IDLE
+            && self.mesh_batch.capacity() < runs.capacity()
+        {
+            self.mesh_batch = runs;
         }
     }
 
@@ -6634,6 +6664,7 @@ impl State {
         self.mesh_batch_open = false;
         let windowed = std::mem::take(&mut self.mesh_batch_windows);
         if self.mesh_batch.is_empty() {
+            debug_assert!(self.mesh_windows_before.is_none());
             self.mesh_batch_used = 0;
             return;
         }
@@ -6660,10 +6691,19 @@ impl State {
             (None, Some(w)) => w.va_at(r.offset),
             _ => b.va_at(r.offset),
         };
-        let headers: Vec<(u64, u32, bool)> = runs.iter().filter(|r| r.groups.is_none())
-            .map(|r| (va(r), r.max_primitives, r.indexed)).collect();
-        let indexed = runs.iter().any(|r| r.indexed);
-        let indexed_signature = if indexed && !headers.is_empty() { host_signature_cloned(1, 20) } else { None };
+        let mut headers = smallvec::SmallVec::<[(u64, u32, bool); 32]>::new();
+        let (mut indexed, mut columns) = (false, false);
+        let (mut need_indexed, mut need_plain) = (false, false);
+        for run in &runs {
+            indexed |= run.indexed;
+            columns |= !run.indexed;
+            if run.groups.is_none() {
+                headers.push((va(run), run.max_primitives, run.indexed));
+                need_indexed |= run.indexed;
+                need_plain |= !run.indexed;
+            }
+        }
+        let indexed_signature = if need_indexed { host_signature_cloned(1, 20) } else { None };
         let indirect = !headers.is_empty();
         // Where an indirect run's header lies, as the arguments of its draw: its window's buffer
         // and the offset there, else the mesh buffer at its offset.
@@ -6671,7 +6711,7 @@ impl State {
             Some(w) => w.resource_at(offset),
             None => (&b.resource, offset),
         };
-        let draw_signature = if indirect { host_signature_cloned(0, 16) } else { None };
+        let draw_signature = if need_plain { host_signature_cloned(0, 16) } else { None };
         // The title's state, back once the batch is recorded.
         let pipeline = self.pipeline;
         let mut graphics = std::mem::take(&mut self.graphics);
@@ -6681,12 +6721,25 @@ impl State {
         let (blend, stencil, depth_bounds) = (self.blend, self.stencil, self.depth_bounds);
         // Include header writes and the transition for reading in the dispatch interval.
         crate::cardzones::mesh_phase(list, crate::cardzones::MESH_DISPATCH);
-        // SAFETY: an open list; the buffer is in the common state between batches and runs.
-        if unsafe { mf::batch_begin(list, committed, w, &headers) } {
+        let windows_before = self.mesh_windows_before.take();
+        debug_assert!(windows_before.is_none() || (w.is_some() && indirect));
+        let windows_before = windows_before.unwrap_or(D3D12_RESOURCE_STATE_COMMON);
+        // SAFETY: this list owns the batch. Only a preceding full-window
+        // flush can leave windows out of COMMON, in the recorded state.
+        if unsafe { mf::batch_begin(list, committed, w, &headers, windows_before) } {
             self.host_compute_lost();
         }
         // The dispatches. A run whose compute bind fails is not drawn.
-        let mut dispatched = vec![false; runs.len()];
+        // Each PendingMesh holds its title pipeline until mesh_batch_recycle.
+        // Keep the resolved graphics half for one flush, without a second
+        // pipeline lookup per draw. None still means no successful dispatch.
+        let mut dispatched = smallvec::SmallVec::<[Option<&HostPipeline>; 64]>::new();
+        dispatched.resize(runs.len(), None);
+        let mut last_signature: Option<(u32, ID3D12CommandSignature)> = None;
+        let fast = mf::fast();
+        let draw_reference = mf::draw_reference();
+        let compact_backing = indirect && w.map_or(mf::SLOT_BYTES, |w| w.backed) == u64::from(mf::compact_bytes());
+        let mut gated = 0;
         for i in 0..runs.len() {
             // The run's unmade lists from the run before's, as the title's own binds would have
             // carried them from one dispatch to the next.
@@ -6696,41 +6749,58 @@ impl State {
                 }
             }
             let (run, ran) = (&mut runs[i], &mut dispatched[i]);
-            let Some(mc) = crate::pipeline::host_pipeline(run.pipeline as This).and_then(|p| p.mesh_compute.as_deref())
-            else {
+            let Some(graphics) = crate::pipeline::host_pipeline(run.pipeline as This) else { continue };
+            let Some(mc) = graphics.mesh_compute.as_deref() else { continue };
+            if graphics.compute || !graphics.mesh || crate::pipeline::is_skipped(run.pipeline as This) {
                 continue;
-            };
+            }
             self.pipeline = run.pipeline;
             std::mem::swap(&mut self.graphics, &mut run.graphics);
             std::mem::swap(&mut self.table_slots[0], &mut run.tables);
-            if self.mesh_batch_bind(list, mc, va(run)) {
+            // Direct draws have a fixed CPU count. Only indirect draws consume
+            // the compact producer's IndexCount from the initialized header.
+            let cs = if compact_backing && run.groups.is_none() && run.arguments.is_some()
+                && matches!(run.quad_mask, None | Some(u64::MAX))
+            {
+                mc.depth_indices.as_deref().unwrap_or(&mc.cs)
+            } else {
+                &mc.cs
+            };
+            if self.mesh_batch_bind(list, cs, va(run)) {
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("meshcs {} {} at {:#x}", run.direct, mc.cs.name, run.offset));
+                list.note_op(|| format!("meshcs {} {} at {:#x}", run.direct, cs.name, run.offset));
                 #[cfg(not(feature = "diagnostics"))]
-                list.note_program(|| format!("meshcs {}", mc.cs.name));
+                list.note_program(|| format!("meshcs {}", cs.name));
                 // (Only an indirect run asks for a signature: none is made for stride 0.)
                 match &run.arguments {
                     None => {
                         // SAFETY: an open list in a batch with the compute pipeline bound.
                         unsafe { l.Dispatch(run.direct, 1, 1) };
-                        *ran = true;
+                        *ran = Some(graphics);
                     }
                     Some(arguments) => {
-                        if let Some(signature) = host_signature_cloned(2, run.stride) {
+                        // Adjacent commands generally share the same signature.
+                        // Retain one COM reference per stride change, not per run.
+                        if last_signature.as_ref().map(|(stride, _)| *stride) != Some(run.stride) {
+                            last_signature = host_signature_cloned(2, run.stride).map(|sig| (run.stride, sig));
+                        }
+                        if let Some((_, signature)) = &last_signature {
+                            let count = mf::gate(arguments, run.at, run.count.as_ref().map(|(c, at)| (c, *at)), fast);
+                            gated += u64::from(fast && run.count.is_none());
                             // SAFETY: as above; live buffers readable by indirect execution (they
                             // were made so at the title's call, and nothing of the title's ran
                             // since).
                             unsafe {
                                 l.ExecuteIndirect(
-                                    &signature,
+                                    signature,
                                     1,
                                     arguments,
                                     run.at,
-                                    run.count.as_ref().map(|c| &c.0),
-                                    run.count.as_ref().map_or(0, |c| c.1),
+                                    count.map(|c| c.0),
+                                    count.map_or(0, |c| c.1),
                                 )
                             };
-                            *ran = true;
+                            *ran = Some(graphics);
                         }
                     }
                 }
@@ -6738,16 +6808,20 @@ impl State {
             std::mem::swap(&mut self.graphics, &mut run.graphics);
             std::mem::swap(&mut self.table_slots[0], &mut run.tables);
         }
+        if gated != 0 {
+            mf::count(mf::GUARDED, gated);
+        }
         self.mesh_slot_va = 0;
         // SAFETY: an open list in a batch; the buffer lives as long as the process.
-        let read = unsafe { mf::batch_readable(l, committed, w, indirect, indexed) };
+        let read = unsafe { mf::batch_readable(l, committed, w, indirect, indexed, columns) };
         crate::cardzones::mesh_phase(list, crate::cardzones::MESH_DRAW);
         // The draws, each with its run's dynamic state (`applied`: what the list has).
         let mut applied = (blend, stencil, depth_bounds);
         // The viewports and scissors on the list: the title's, until a run's differ. While a
         // run draws, `self` holds its dynamic state, so that what puts the kept state on the
         // list again in its binds ([`State::flush_replay`], counted) puts the run's.
-        let (mut on_viewports, mut on_scissors) = (self.viewports.clone(), self.scissors.clone());
+        let mut on_viewports = smallvec::SmallVec::<[D3D12_VIEWPORT; 2]>::from_slice(&self.viewports);
+        let mut on_scissors = smallvec::SmallVec::<[RECT; 2]>::from_slice(&self.scissors);
         let (mut title_viewports, mut title_scissors) =
             (std::mem::take(&mut self.viewports), std::mem::take(&mut self.scissors));
         let mut drawn = 0u64;
@@ -6765,13 +6839,16 @@ impl State {
             self.mesh_slot_va = va(run);
             let agains = self.set_agains;
             let signature = if run.indexed { &indexed_signature } else { &draw_signature };
-            let ready = ran && self.prepare_for(list, false, true) && (run.groups.is_some() || signature.is_some());
+            let ready = (run.groups.is_some() || signature.is_some())
+                && ran.is_some_and(|p| self.prepare_with(list, p, false));
             std::mem::swap(&mut self.viewports, &mut run.viewports);
             std::mem::swap(&mut self.scissors, &mut run.scissors);
             if self.set_agains != agains {
                 // The list holds the run's state now (what it does not set stays as it was).
-                on_viewports.clone_from(&run.viewports);
-                on_scissors.clone_from(&run.scissors);
+                on_viewports.clear();
+                on_viewports.extend_from_slice(&run.viewports);
+                on_scissors.clear();
+                on_scissors.extend_from_slice(&run.scissors);
                 applied = (
                     run.blend.or(applied.0),
                     run.stencil.or(applied.1),
@@ -6784,11 +6861,13 @@ impl State {
                 // (A run before any was set leaves the list's: none to draw through anyway.)
                 if !run.viewports.is_empty() && !same_bytes(&on_viewports, &run.viewports) {
                     viewports(list, &run.viewports);
-                    on_viewports.clone_from(&run.viewports);
+                    on_viewports.clear();
+                    on_viewports.extend_from_slice(&run.viewports);
                 }
                 if !run.scissors.is_empty() && !same_bytes(&on_scissors, &run.scissors) {
                     scissors(list, &run.scissors);
-                    on_scissors.clone_from(&run.scissors);
+                    on_scissors.clear();
+                    on_scissors.extend_from_slice(&run.scissors);
                 }
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| {
@@ -6802,7 +6881,13 @@ impl State {
                 // SAFETY: an open list with the graphics pipeline and everything set; the
                 // buffer readable (its headers as arguments too, with `indirect`).
                 unsafe {
-                    l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    // Graphics replay updates or invalidates host_topology. Draw-only
+                    // signatures leave it alone, so keep the triangle list across runs.
+                    let triangles = windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                    if self.host_topology != Some(triangles.0 as u32) {
+                        l.IASetPrimitiveTopology(triangles);
+                        self.host_topology = Some(triangles.0 as u32);
+                    }
                     if run.indexed {
                         let bytes = match (run.groups, w) {
                             (Some(n), _) => u64::from(larp_shader::emit::MESH_OUT_HEADER)
@@ -6819,8 +6904,14 @@ impl State {
                         (Some(n), _) => l.DrawInstanced(run.max_primitives * 3, n, 0, 0),
                         (None, Some(signature)) => {
                             let (resource, at) = header_at(run.offset);
-                            let count = mf::count_at(run.indexed, at);
-                            l.ExecuteIndirect(signature, 1, resource, at, Some(resource), count)
+                            // One generated header per run. Empty runs already have
+                            // IndexCount=0 or InstanceCount=0; no second GPU count read.
+                            if draw_reference {
+                                let count = mf::count_at(run.indexed, at);
+                                l.ExecuteIndirect(signature, 1, resource, at, Some(resource), count)
+                            } else {
+                                l.ExecuteIndirect(signature, 1, resource, at, None, 0)
+                            }
                         }
                         (None, None) => unreachable!("checked by ready"),
                     }
@@ -6866,10 +6957,10 @@ impl State {
         // One batch in `SAMPLE_EVERY` with indirect runs has their group counts sampled.
         static SAMPLED: AtomicU64 = AtomicU64::new(0);
         let samples: Vec<mf::Sample> =
-            if indirect && SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(mf::SAMPLE_EVERY) {
+            if !cfg!(feature = "quiet") && indirect && SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(mf::SAMPLE_EVERY) {
                 runs.iter()
                     .zip(&dispatched)
-                    .filter(|(r, ran)| **ran && r.groups.is_none())
+                    .filter(|(r, ran)| ran.is_some() && r.groups.is_none())
                     .map(|(r, _)| mf::Sample {
                         indexed: r.indexed,
                         offset: r.offset,
@@ -6882,10 +6973,16 @@ impl State {
             };
         // SAFETY: an open list; the buffer is in the state the draws read it in.
         unsafe {
-            if topology_set {
+            if topology_set && self.host_topology != Some(host_topology(topology)) {
                 l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(topology) as i32));
             }
-            mf::batch_end(l, committed, w, indirect, read, &samples);
+            // FULL_WINDOWS is raised only when allocating the first indirect
+            // run of a successor batch, with no intervening list cut. Preserve
+            // the exact state, including INDEX_BUFFER for mixed batches.
+            let carry = why == mf::FULL_WINDOWS && w.is_some() && indirect
+                && samples.is_empty() && mf::chain_windows();
+            mf::batch_end(l, committed, w, indirect, read, &samples, carry);
+            self.mesh_windows_before = carry.then_some(read | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         }
         crate::cardzones::mesh_phase(list, crate::cardzones::AFTER_MESH);
         // What the list's topology is now, for `apply_topology`'s skip: the title's (set just
@@ -6899,7 +6996,9 @@ impl State {
         if drawn == 0 {
             mf::count(mf::EMPTY_BATCHES, 1);
         }
-        mf::note(mf::Trace::Flush { why, runs: runs.len(), drawn, used, windowed });
+        if !cfg!(feature = "quiet") {
+            mf::note(mf::Trace::Flush { why, runs: runs.len(), drawn, used, windowed });
+        }
         self.mesh_batch_recycle(runs);
     }
 
@@ -6937,10 +7036,12 @@ impl State {
         let Some(mc) = p.mesh_compute.as_deref() else {
             return false;
         };
-        let draw = if mc.indexed { host_signature_cloned(1, 20) } else { host_signature_cloned(0, 16) };
-        let (Some(dispatch), Some(draw)) = (host_signature_cloned(2, stride), draw) else {
+        // Verify the signatures before reserving a window. The batched path
+        // takes references once at flush, not two COM clones per record.
+        let (draw_kind, draw_stride) = if mc.indexed { (1, 20) } else { (0, 16) };
+        if !has_host_signature(draw_kind, draw_stride) || !has_host_signature(2, stride) {
             return false;
-        };
+        }
         let Some(b) = crate::mesh_fallback::buffer() else {
             once!("mesh fallback: no mesh buffer, mesh draws are dropped");
             return false;
@@ -6956,16 +7057,23 @@ impl State {
             run.stride = stride;
             run.count = count.map(|(c, at)| (c.clone(), at));
             crate::mesh_fallback::count(crate::mesh_fallback::INDIRECT_RUNS, 1);
-            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Indirect {
-                name: p.name.clone(),
-                at,
-                stride,
-                counted: count.is_some(),
-                max_primitives: mc.layout.max_primitives,
-                offset,
-            });
+            if !cfg!(feature = "quiet") {
+                crate::mesh_fallback::note(crate::mesh_fallback::Trace::Indirect {
+                    name: p.name.clone(),
+                    at,
+                    stride,
+                    counted: count.is_some(),
+                    max_primitives: mc.layout.max_primitives,
+                    offset,
+                });
+            }
             return true;
         }
+        let (Some(dispatch), Some(draw)) =
+            (host_signature_cloned(2, stride), host_signature_cloned(draw_kind, draw_stride))
+        else {
+            return false;
+        };
         self.mesh_slot_va = b.va;
         self.title_side_graphics = true;
         let bound = self.bind(list, &mc.cs, true);
@@ -6998,12 +7106,14 @@ impl State {
             self.input_index = None;
             crate::mesh_fallback::count(crate::mesh_fallback::INDEXED, 1);
         }
-        crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
-            "{} indirect at={at:#x} stride={stride} counted={} max_primitives={} drawn={drawn}",
-            p.name,
-            count.is_some(),
-            mc.layout.max_primitives
-        )));
+        if !cfg!(feature = "quiet") {
+            crate::mesh_fallback::note(crate::mesh_fallback::Trace::Single(format!(
+                "{} indirect at={at:#x} stride={stride} counted={} max_primitives={} drawn={drawn}",
+                p.name,
+                count.is_some(),
+                mc.layout.max_primitives
+            )));
+        }
         drawn
     }
 
@@ -7419,6 +7529,8 @@ impl State {
             }
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
+            #[cfg(feature = "diagnostics")]
+            let diagnostic_pipeline = self.pipeline;
             if let Some(built) = self.built_mut_opt(compute, at)
                 && built.made
                 && built.part == part
@@ -7499,7 +7611,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(diagnostic_pipeline, t));
                                 }
                             }
                         }
@@ -8854,6 +8966,12 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            if vertices == 3 && instances == 1 && self.depth == 0 && crate::hudless::wanted()
+                && let &[target] = self.targets.as_slice()
+                && let Some(pipeline) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                crate::hudless::before_target_draw(list, target as This, pipeline, true);
+            }
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
             } else if expand_rects {
@@ -9521,10 +9639,14 @@ fn has_host_signature(kind: u32, stride: u32) -> bool {
 /// Returns a cloned host command signature for `(kind, stride)` from the
 /// thread-local cache (creating once under the global lock on first sight).
 fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    if !has_host_signature(kind, stride) {
-        return None;
+    if let Some(signature) = HOST_SIGNATURES.with_borrow(|m| {
+        m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone())
+    }) {
+        return Some(signature);
     }
-    HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()))
+    let signature = host_signature_made(kind, stride)?;
+    HOST_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    Some(signature)
 }
 
 /// [`host_signature_cloned`], from the signatures every thread shares.

@@ -73,7 +73,8 @@ pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
+        // Quiet builds use the normal worker path without draw-count sampling.
+        let auto = !cfg!(feature = "quiet") && asked.as_deref() == Some("auto");
         // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
         let enabled = match asked.as_deref() {
             Some("0" | "off" | "false" | "no") => false,

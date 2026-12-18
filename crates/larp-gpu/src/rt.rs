@@ -808,6 +808,9 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
 fn count(hash: &str, what: usize) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;

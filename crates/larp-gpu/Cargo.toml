@@ -36,6 +36,7 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [features]
+quiet = ["tracing/release_max_level_off"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

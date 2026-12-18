@@ -7,6 +7,8 @@
 //! leaves room for whatever stride a title assumes.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::sync::{Arc, Mutex, Weak};
+
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
@@ -71,7 +73,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -91,7 +93,7 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if !self.desc.shader_visible() {
             return None;
@@ -106,9 +108,15 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
+                let h = Arc::new(h);
+                if !self.samplers() {
+                    let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+                    heaps.retain(|(_, heap)| heap.strong_count() != 0);
+                    heaps.push((self.start, Arc::downgrade(&h)));
+                }
                 Some(h)
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -154,6 +162,22 @@ static SHADER_HEAPS: ShaderHeaps = ShaderHeaps {
     ranges: std::sync::RwLock::new(Vec::new()),
     generation: std::sync::atomic::AtomicU64::new(0),
 };
+
+/// A reset can run while the title destroys a descriptor heap. Pin just
+/// the host heap for the scan, without reading through a title pointer or
+/// holding a registry lock while waiting for individual slots.
+static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let heaps: Vec<_> = VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
+        .collect();
+    let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
+    heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
+}
 
 type HeapRanges = Vec<(u64, u64, usize)>;
 
@@ -1492,6 +1516,28 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
 }
 
+/// The exact object views about to expire in `forget`. A counter's index
+/// can outlive its view and already name an unrelated resource. Only the
+/// primary resource owns the copy shown by the descriptor.
+pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+}
+
+impl Views {
+    fn pool_view_keys(&self, resource: usize) -> Vec<u64> {
+        self.by_resource
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| {
+                let (view, generation) = &self.list[i as usize];
+                (view.resources()[0] == resource && self.index.get(view) == Some(&i))
+                    .then_some(u64::from(*generation) << 32 | u64::from(i))
+            })
+            .collect()
+    }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     WAITING
@@ -2184,6 +2230,32 @@ mod placed_view_tests {
         assert!(crate::texevents::take_test_mirror(handle));
         remake_batch(&[handle], host::By::Drain, false);
         assert_eq!(*heap.pending.lock().unwrap(), [0]);
+    }
+
+    #[test]
+    fn pool_view_keys_exclude_counters_and_reused_table_entries() {
+        let mut views = Views {
+            list: Default::default(), index: Default::default(), by_resource: Default::default(),
+            free: Default::default(), shapes: 0, ownerless: Default::default(),
+        };
+        let resource = 100;
+        let counter = 200;
+        let view = View::Unordered(resource, counter, None);
+        let [index, generation] = views.entry(view.clone());
+        let old = u64::from(generation) << 32 | u64::from(index);
+        assert_eq!(views.pool_view_keys(resource), [old]);
+        assert!(views.pool_view_keys(counter).is_empty());
+
+        // As in forget, an entry released through its counter remains in
+        // the primary object's reverse index after the entry is reused.
+        views.index.remove(&view);
+        views.list[index as usize].1 += 1;
+        views.free.push(index);
+        let [reused, next] = views.entry(View::Shader(300, None));
+        assert_eq!(index, reused);
+        assert_ne!(generation, next);
+        assert!(views.pool_view_keys(resource).is_empty());
+        assert_eq!(views.pool_view_keys(300), [u64::from(next) << 32 | u64::from(index)]);
     }
 
     #[test]

@@ -32,6 +32,16 @@ use crate::dxbc::{Container, FourCC};
 /// translated as compute with `layout`, drawn with the translated pixel
 /// shader `ps` (its [`super::HostShader::dxil`]) if the pipeline has one.
 pub fn mesh_vs(layout: &MeshOut, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    variant(layout, ps, false)
+}
+
+/// Specialize the Pascal pass-through stage to the linked pixel shader.
+/// The compute stage and its ABI are identical in both paths.
+pub fn mesh_vs_fast(layout: &MeshOut, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    variant(layout, ps, true)
+}
+
+fn variant(layout: &MeshOut, ps: Option<&[u8]>, fast: bool) -> Result<Vec<u8>, ShaderError> {
     let vertex = super::signature(&layout.osg1)?;
     let primitive = super::signature(&layout.psg1)?;
     let wanted = match ps {
@@ -44,7 +54,7 @@ pub fn mesh_vs(layout: &MeshOut, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderErr
         }
         None => Vec::new(),
     };
-    build(layout, vertex, &primitive, &wanted)
+    build(layout, vertex, &primitive, &wanted, fast)
 }
 
 /// Where an output's value comes from.
@@ -66,6 +76,7 @@ fn build(
     vertex: Vec<SigElement>,
     primitive: &[SigElement],
     ps_inputs: &[SigElement],
+    fast: bool,
 ) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if vertex.len() != layout.vertex_at.len() || primitive.len() != layout.primitive_at.len() {
@@ -97,6 +108,13 @@ fn build(
             if e.kind != 0 {
                 moved.push(id);
             }
+            continue;
+        }
+        // Keep rasterizer semantics and every potentially consumed register.
+        // Corner stand-ins below still resolve against the ORIGINAL signature.
+        if fast && e.kind == 0 && !ps_inputs.iter().any(|input| {
+            input.row == e.row || (input.index == e.index && input.name.eq_ignore_ascii_case(&e.name))
+        }) {
             continue;
         }
         outputs.push(SigElement {
@@ -220,18 +238,33 @@ fn build(
     let base = s.m.bin(b, Bin::Add, base, header);
     // The dword of vertex or primitive `n` in the slot's column at `column` ([`MeshOut`]).
     let four = k(&mut s, 4);
-    let dword = |s: &mut Shader, column: u32, n: V| {
+    let dword = |s: &mut Shader, b: usize, column: u32, n: V| {
         let at = s.m.bin(b, Bin::Mul, n, four);
         let at = s.m.bin(b, Bin::Add, at, base);
         let column = s.m.i32(column);
         let at = s.m.bin(b, Bin::Add, at, column);
-        load(s, at)
+        load(s, b, at)
     };
     // The compute stage already removed edge flags and zeroed culled primitives.
     // One load also supplies the other corners for barycentric stand-ins.
-    let packed = dword(&mut s, layout.primitive_column(0), prim);
+    let packed = dword(&mut s, b, layout.primitive_column(0), prim);
     let zero = k(&mut s, 0);
     let packed = s.m.select(b, past, zero, packed);
+    // The compute pass writes 0 to unused/culled triangles. A real triangle
+    // with three zero indices has zero area as well. All three invocations
+    // observe the same word. Skip the dependent loads, never a depth or
+    // visibility test. A position-only pass is too cheap for this branch.
+    let entry = b;
+    let guarded = fast && s.outputs.iter().map(|o| u32::from(o.cols)).sum::<u32>() > 4;
+    let (b, export) = if guarded {
+        let live = s.m.new_block();
+        let export = s.m.new_block();
+        let empty = s.m.cmp(entry, super::bitcode::pred::EQ, packed, zero);
+        s.m.terminate(entry, Term::CondBr(empty, export, live));
+        (live, export)
+    } else {
+        (entry, entry)
+    };
     let ten = k(&mut s, 10);
     let shift = s.m.bin(b, Bin::Mul, corner, ten);
     let unpack = |s: &mut Shader, shift: V| {
@@ -265,9 +298,9 @@ fn build(
                 Source::Out { primitive, at } => {
                     let at = at + 4 * u32::from(col);
                     if primitive {
-                        dword(&mut s, layout.primitive_column(at), prim)
+                        dword(&mut s, b, layout.primitive_column(at), prim)
                     } else {
-                        dword(&mut s, layout.vertex_column(at), index)
+                        dword(&mut s, b, layout.vertex_column(at), index)
                     }
                 }
                 Source::Weights => {
@@ -278,26 +311,38 @@ fn build(
                     s.m.cast(b, super::bitcode::Cast::Bitcast, w, i32t)
                 }
                 Source::Corner { at, .. } => match (at, corner_vertex) {
-                    (Some(at), Some(v)) => dword(&mut s, layout.vertex_column(at), v),
+                    (Some(at), Some(v)) => dword(&mut s, b, layout.vertex_column(at), v),
                     _ => zero,
                 },
             };
+            let bits = if guarded {
+                // Three identical, finite positions (0,0,0,1) and no
+                // uninitialized attributes on the zero-primitive path.
+                let dead = if s.outputs[id].kind == 3 && col == 3 { k(&mut s, 1.0f32.to_bits()) } else { zero };
+                let joined = s.m.phi(export, i32t);
+                s.m.set_phi(joined, vec![(dead, entry), (bits, b)]);
+                joined
+            } else {
+                bits
+            };
             let (name, value) = if float {
-                ("storeOutput.f32", s.m.cast(b, super::bitcode::Cast::Bitcast, bits, f32t))
+                ("storeOutput.f32", s.m.cast(export, super::bitcode::Cast::Bitcast, bits, f32t))
             } else {
                 ("storeOutput.i32", bits)
             };
             let args = [k(&mut s, id as u32), k(&mut s, 0), s.m.i8(col), value];
-            s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+            s.op(export, name, Attr::NoUnwind, s.t.void, 5, &args);
         }
     }
-    s.m.terminate(b, Term::Ret);
+    if guarded {
+        s.m.terminate(b, Term::Br(export));
+    }
+    s.m.terminate(export, Term::Ret);
     Ok(s.finish())
 }
 
 /// The dword at byte `at` of [`super::SLOT_MESH_IN`], as an i32.
-fn load(s: &mut Shader, at: V) -> V {
-    let b = s.entry;
+fn load(s: &mut Shader, b: usize, at: V) -> V {
     let handle = s.root_srv_handle(super::SLOT_MESH_IN);
     let (undef, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
     let r = s.op(

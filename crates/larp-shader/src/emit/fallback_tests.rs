@@ -345,6 +345,7 @@ fn per_primitive_outputs_lie_in_columns_past_the_index_words() {
     let ps = container::build(&[(b"ISG1", &container::signature(&[SigElement { row: Some(1), ..primitive_data() }], false))]);
     let vs = mesh_vs_shader(&cs, Some(&ps));
     validate("its vertex shader", &vs.dxil);
+    validate("guarded primitive data", &mesh_vs_fast(cs.mesh_out.as_ref().unwrap(), Some(&ps)).unwrap());
     let read = places("rawBufferLoad.f32", &known(3 * 9 + 1, 2, 3 | 17 << 10 | 30 << 20));
     assert_eq!(read[read.len() - 3..], columns(2, 9));
 }
@@ -385,7 +386,26 @@ fn indexed_mesh_passes_are_separate_from_full_compute() {
         validate("hybrid indices", &cs.dxil);
         // (an index buffer: one triangle after the other, not columns)
         assert_eq!(places("rawBufferStore.i32", &known(7, 5, 0)), [256 + 5 * 384 + 7 * 12]);
+        for pass in [MeshPass::SingleWrite, MeshPass::DepthIndices(32 << 20)] {
+            let alternative = with_mesh_pass(pass, || triangle_mesh(prim)).unwrap();
+            assert_eq!(alternative.mesh_out.as_ref(), Some(m));
+            assert_eq!(alternative.root_uavs, cs.root_uavs);
+            validate("hybrid index producer", &alternative.dxil);
+            if prim == TRIANGLE {
+                let module = shader::FINISHED.take().unwrap();
+                let known = known(7, 5, 0);
+                assert_eq!(module.calls("rawBufferStore.i32", &known).len(), 1);
+                if matches!(pass, MeshPass::DepthIndices(_)) {
+                    assert_eq!(module.calls("wavePrefixOp", &known).len(), 1);
+                    assert_eq!(module.calls("waveAllOp", &known).len(), 1);
+                }
+                shader::FINISHED.set(Some(module));
+            }
+        }
         let full = triangle_mesh(prim).unwrap().mesh_out.unwrap();
+        let once = with_mesh_pass(MeshPass::FullSingle, || triangle_mesh(prim)).unwrap();
+        assert_eq!(once.mesh_out.as_ref(), Some(&full));
+        validate("mesh single store", &once.dxil);
         assert_eq!((full.vertex_stride, full.primitive_stride), (16, 4));
     }
     TEST_MESH_COMPUTE.set(previous);
@@ -739,6 +759,25 @@ fn vs_output(name: &str, kind: u8, row: u32) -> SigElement {
 }
 
 #[test]
+fn pascal_vertex_fast_path_preserves_live_rows_and_system_values() {
+    let mut unused = vs_output("TEXCOORD", 0, 2);
+    unused.index = 1;
+    let outputs = [vs_output("SV_Position", 3, 0), vs_output("TEXCOORD", 0, 1), unused];
+    let layout = MeshOut::new(32, 32, &outputs, &[]);
+    let ps = container::build(&[(b"ISG1", &container::signature(&outputs[1..2], true))]);
+    for (pixel, expected) in [(None, 1), (Some(ps.as_slice()), 2)] {
+        let vs = mesh_vs_fast(&layout, pixel).unwrap();
+        let c = Container::parse(&vs).unwrap();
+        let written = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(written.len(), expected);
+        for (src, dst) in outputs.iter().zip(written.iter()) {
+            assert_eq!((&src.name, src.index, src.row, src.cols), (&dst.name, dst.index, dst.row, dst.cols));
+        }
+        validate("pascal mesh visibility", &vs);
+    }
+}
+
+#[test]
 fn mesh_vs_loads_mixed_width_outputs() {
     let mut outputs = vec![vs_output("SV_Position", 3, 0)];
     for cols in 1..=4u8 {
@@ -766,6 +805,7 @@ fn mesh_vs_writes_the_barycentrics_stand_ins() {
     for (name, words, ena) in barycentric_programs() {
         let ps = pixel_without_barycentrics(&words, ena).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (_, inputs) = parts(&ps);
+        validate("guarded barycentrics", &mesh_vs_fast(&layout, Some(&ps.dxil)).unwrap());
         let vs = mesh_vs(&layout, Some(&ps.dxil)).unwrap_or_else(|e| panic!("{name}: mesh_vs: {e}"));
         let c = Container::parse(&vs).unwrap();
         let written = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();

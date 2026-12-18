@@ -17,17 +17,17 @@ const SOURCE: &str = r#"
 cbuffer Runs : register(b0) { uint runs; };
 // A run's header: its place in `to` in dwords, its first two dwords, and how many it has (the rest are zeros).
 StructuredBuffer<uint4> headers : register(t0);
-RWStructuredBuffer<uint> to : register(u0);
-[numthreads(64, 1, 1)]
+RWStructuredBuffer<uint4> to : register(u0);
+[numthreads(32, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x < runs) {
         uint4 h = headers[id.x];
-        to[h.x] = h.y;
-        to[h.x + 1u] = h.z;
-        to[h.x + 2u] = 0;
-        to[h.x + 3u] = 0;
+        // Headers begin on a 256-byte boundary. Only the fifth dword
+        // belongs to the indexed header, leave its padding untouched.
+        uint slot = h.x >> 2u;
+        to[slot] = uint4(h.y, h.z, 0u, 0u);
         if (h.w > 4u) {
-            to[h.x + 4u] = 0;
+            to[slot + 1u].x = 0u;
         }
     }
 }
@@ -69,12 +69,12 @@ fn writer() -> Option<&'static Writer> {
 
 /// The headers that go in one dispatch, as ranges of `headers` (address, primitives a group, indexed) in order: those
 /// the program reaches from the address of the first (a view's offsets have 32 bits).
-fn together(headers: &[(u64, u32, bool)]) -> Vec<Range<usize>> {
+fn together(headers: &[(u64, u32, bool)]) -> smallvec::SmallVec<[Range<usize>; 2]> {
     const REACH: u64 = (1 << 32) - 64;
-    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut out = smallvec::SmallVec::<[Range<usize>; 2]>::new();
     for (k, &(va, ..)) in headers.iter().enumerate() {
         match out.last_mut() {
-            Some(r) if (headers[r.start].0..headers[r.start].0 + REACH).contains(&va) => r.end = k + 1,
+            Some(r) if va.wrapping_sub(headers[r.start].0) < REACH => r.end = k + 1,
             _ => out.push(k..k + 1),
         }
     }
@@ -87,6 +87,9 @@ fn together(headers: &[(u64, u32, bool)]) -> Vec<Range<usize>> {
 /// neither, if there is no pipeline for it or no scratch memory.
 pub(crate) fn write(list: &HostList, headers: &[(u64, u32, bool)], before: impl FnOnce()) -> bool {
     const RECORD: u64 = 16;
+    if headers.is_empty() || headers.iter().any(|&(va, ..)| va & 15 != 0) {
+        return false;
+    }
     let Some(w) = writer() else { return false };
     let Some((from, to)) = list.scratch(headers.len() as u64 * RECORD) else { return false };
     before();
@@ -96,6 +99,8 @@ pub(crate) fn write(list: &HostList, headers: &[(u64, u32, bool)], before: impl 
     unsafe {
         l.SetComputeRootSignature(&w.root);
         l.SetPipelineState(&w.pso);
+        // The usual 24 windows share a single reserved resource. Keep
+        // the general range splitter for nonmonotone/large GPU addresses.
         for range in together(headers) {
             let base = headers[range.start].0;
             for (k, &(va, max_primitives, indexed)) in headers.iter().enumerate().take(range.end).skip(range.start) {
@@ -106,7 +111,7 @@ pub(crate) fn write(list: &HostList, headers: &[(u64, u32, bool)], before: impl 
             l.SetComputeRoot32BitConstant(0, range.len() as u32, 0);
             l.SetComputeRootShaderResourceView(1, from + range.start as u64 * RECORD);
             l.SetComputeRootUnorderedAccessView(2, base);
-            l.Dispatch((range.len() as u32).div_ceil(64), 1, 1);
+            l.Dispatch((range.len() as u32).div_ceil(32), 1, 1);
         }
     }
     true
@@ -123,7 +128,7 @@ mod tests {
         let at = |va: u64| (va, 1, false);
         // Windows of one reserved buffer in a row, then those of another below it, then one too far from the first.
         let runs = [at(8 * GIB), at(8 * GIB + (64 << 20)), at(12 * GIB - (64 << 20)), at(2 * GIB), at(2 * GIB), at(6 * GIB)];
-        assert_eq!(together(&runs), [0..3, 3..5, 5..6]);
+        assert_eq!(together(&runs).as_slice(), &[0..3, 3..5, 5..6]);
         assert!(together(&[]).is_empty());
     }
 }

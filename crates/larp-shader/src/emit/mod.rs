@@ -138,7 +138,7 @@ pub use lower::{
     set_host_barycentrics, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
 };
 pub use bary_gs::{bary_gs, needs_bary_gs};
-pub use mesh_vs::mesh_vs;
+pub use mesh_vs::{mesh_vs, mesh_vs_fast};
 pub use rect::{rect_bary_gs, rect_list_gs};
 pub use shader::{MESH_OUT_BYTES, MESH_OUT_HEADER, MeshOut, SLOT_MESH_IN, SLOT_MESH_OUT};
 
@@ -433,9 +433,16 @@ pub struct UserData {
 /// variants must not replace the regular translation in the shader cache: a pipeline that refuses
 /// them falls back to it.
 pub fn hybrid_mesh(container: &[u8]) -> Result<(HostShader, HostShader), ShaderError> {
+    hybrid_mesh_indices(container, false)
+}
+
+/// The single-write variant keeps primitive order and the full draw count.
+/// Lowering reverts to pre-clearing when an exit can bypass the export.
+pub fn hybrid_mesh_indices(container: &[u8], single_write: bool) -> Result<(HostShader, HostShader), ShaderError> {
     use lower::MeshPass;
     let mut vs = lower::with_mesh_pass(MeshPass::Vertex, || translate(container))?;
-    let mut cs = lower::with_mesh_pass(MeshPass::Indices, || translate(container))?;
+    let producer = if single_write { MeshPass::SingleWrite } else { MeshPass::Indices };
+    let mut cs = lower::with_mesh_pass(producer, || translate(container))?;
     if vs.stage != HwStage::Ms || vs.mesh_out.is_some() || !vs.root_uavs.is_empty()
         || !cs.mesh_out.as_ref().is_some_and(|m| m.vertex_stride == 0 && m.primitive_stride == 12)
     {
@@ -445,6 +452,40 @@ pub fn hybrid_mesh(container: &[u8]) -> Result<(HostShader, HostShader), ShaderE
     // Retain the console mesh stage for the binding plan, as on the full compute path.
     cs.stage = HwStage::Ms;
     Ok((cs, vs))
+}
+
+/// Same column layout, primitive order and vertex exports as ordinary
+/// mesh-as-compute. Only the redundant clear is eligible for removal.
+pub fn translate_mesh_single_write(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_pass(lower::MeshPass::FullSingle, || translate(container))
+}
+
+/// Optional index producer for batched indirect depth draws. Always used
+/// with the same vertex shader and mesh binding plan as the hybrid pair.
+pub fn hybrid_depth_indices(container: &[u8], backed: u32) -> Result<HostShader, ShaderError> {
+    let mut cs = lower::with_mesh_pass(lower::MeshPass::DepthIndices(backed), || translate(container))?;
+    if !cs.mesh_out.as_ref().is_some_and(|m| m.vertex_stride == 0 && m.primitive_stride == 12) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "incompatible depth index stream" });
+    }
+    cs.stage = HwStage::Ms;
+    Ok(cs)
+}
+
+/// A depth-only cutout may discard samples but must not depend on the
+/// primitive's original ordinal or produce arbitrary pixel outputs.
+pub fn depth_cutout_compatible(dxil: &[u8]) -> bool {
+    let Ok(c) = Container::parse(dxil) else { return false };
+    let (Some(input), Some(output)) = (c.part(FourCC::ISG1), c.part(FourCC::OSG1)) else { return false };
+    // ROV, wave operations or hardware barycentrics can depend on
+    // ordering or the invocation group. Unknown feature flags fail closed.
+    let safe = c.part(FourCC::SFI0).is_some_and(|p| {
+        crate::dxbc::u32_at(p.data, 0).is_ok_and(|flags| flags & (0x1000 | 0x4000 | 0x2_0000) == 0)
+    });
+    safe && signature(output.data).is_ok_and(|rows| rows.is_empty())
+        && signature(input.data).is_ok_and(|rows| rows.iter().all(|e| {
+            !matches!(e.kind, 10 | 28) && !e.name.eq_ignore_ascii_case("SV_PrimitiveID")
+                && e.name != BARY_INPUT && e.name != VERTEX_INPUT
+        }))
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console

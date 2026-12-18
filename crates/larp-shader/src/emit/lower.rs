@@ -790,7 +790,13 @@ impl UniformJoins {
 /// The hybrid mesh path's translations ([`super::hybrid_mesh`]). Leave the regular mesh
 /// translation intact, including when a worker retries a failed hybrid PSO.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MeshPass { Full, Vertex, Indices }
+pub(super) enum MeshPass { Full, FullSingle, Vertex, Indices, SingleWrite, DepthIndices(u32) }
+
+impl MeshPass {
+    fn single_write(self) -> bool {
+        matches!(self, Self::SingleWrite | Self::FullSingle)
+    }
+}
 
 thread_local! {
     static MESH_PASS: std::cell::Cell<MeshPass> = const { std::cell::Cell::new(MeshPass::Full) };
@@ -819,8 +825,117 @@ fn hybrid_blocked(p: &Program) -> bool {
     })
 }
 
+/// Append at most one triangle per thread. An export in a cycle can execute
+/// more than once even if there is only one static export instruction.
+fn single_primitive_export(parts: &Parts) -> bool {
+    let mut exports = parts.io.exports.iter().filter(|e| e.target == Target::Primitive);
+    let Some(export) = exports.next() else { return false };
+    if exports.next().is_some() {
+        return false;
+    }
+    let blocks = &parts.p.blocks;
+    let site = export.site.0;
+    let Some(block) = blocks.get(site) else { return false };
+    let mut pending = block.preds.clone();
+    let mut visited = vec![false; blocks.len()];
+    while let Some(b) = pending.pop() {
+        if b == site {
+            return false;
+        }
+        if !std::mem::replace(&mut visited[b], true) {
+            pending.extend(blocks[b].preds.iter().copied());
+        }
+    }
+    true
+}
+
+/// Check the generated graph, including returns introduced by lowering.
+/// Removing the store block must leave no path from entry to a return.
+fn every_exit_stores(m: &Module, entry: usize, store: usize) -> bool {
+    let mut visited = vec![false; m.block_count()];
+    let mut todo = vec![entry];
+    let mut reached = false;
+    while let Some(b) = todo.pop() {
+        if b == store {
+            reached = true;
+            continue;
+        }
+        if std::mem::replace(&mut visited[b], true) {
+            continue;
+        }
+        match m.term(b) {
+            Some(Term::Br(to)) => todo.push(to),
+            Some(Term::CondBr(_, a, b)) => todo.extend([a, b]),
+            Some(Term::Ret) | None => return false,
+        }
+    }
+    reached
+}
+
+#[test]
+fn single_write_needs_the_store_on_both_branches() {
+    let mut m = Module::default();
+    let (entry, other, store, end) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+    let predicate = m.bool(true);
+    m.terminate(entry, Term::CondBr(predicate, store, other));
+    m.terminate(store, Term::Br(end));
+    m.terminate(end, Term::Ret);
+    assert!(!every_exit_stores(&m, entry, store));
+    m.terminate(other, Term::Br(store));
+    assert!(every_exit_stores(&m, entry, store));
+    assert!(!every_exit_stores(&m, entry, other));
+}
+
+/// For a power-of-two vertex count, one bit test checks the cull bit
+/// and all three packed indices, ignoring bit 30 and optional edge flags.
+fn packed_reject_mask(count: u32, field: u32) -> Option<u32> {
+    if !count.is_power_of_two() {
+        return None;
+    }
+    let invalid = field & !(count - 1);
+    Some(0x8000_0000 | invalid | (invalid << 10) | (invalid << 20))
+}
+
+#[test]
+fn packed_reject_matches_three_scalar_bounds() {
+    for field in [0x1ffu32, 0x3ff] {
+        assert_eq!(packed_reject_mask(96, field), None);
+        for n in [1u32, 32, 64, 128, 256] {
+            let mask = packed_reject_mask(n, field).unwrap();
+            assert_ne!(mask & 0x8000_0000, 0);
+            for shift in [0, 10, 20] {
+                for i in 0..1024u32 {
+                    let packed = (i << shift) | 0x4000_0000;
+                    assert_eq!(packed & mask != 0, (i & field) >= n);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    if MESH_PASS.get() != MeshPass::Full
+    let pass = MESH_PASS.get();
+    if pass.single_write() {
+        let eligible = parts.mesh_compute
+            && matches!(&parts.native.io, StageIo::Ms(ms) if ms.threads == ms.max_primitives && ms.threads != 0)
+            && single_primitive_export(parts);
+        if eligible && let Ok(result) = lower_pass(parts) {
+            return Ok(result);
+        }
+        // Reuse the parsed program. Never leave an unwritten index slot.
+        let original = if pass == MeshPass::FullSingle { MeshPass::Full } else { MeshPass::Indices };
+        return with_mesh_pass(original, || lower_pass(parts));
+    }
+    lower_pass(parts)
+}
+
+fn lower_pass(parts: &Parts) -> Result<Lowered, ShaderError> {
+    if matches!(MESH_PASS.get(), MeshPass::DepthIndices(_))
+        && (LANE_PAIRS.get() || !single_primitive_export(parts))
+    {
+        return Err(ShaderError::Unsupported { offset: 0, what: "depth indices require native lanes and one non-looping export" });
+    }
+    if !matches!(MESH_PASS.get(), MeshPass::Full | MeshPass::FullSingle)
         && (!parts.mesh_compute || !parts.prims.is_empty()
             // Keep clip/cull distances on the original path until their
             // output matches across compute and vertex shader execution.
@@ -1212,6 +1327,7 @@ struct Lower<'a> {
     /// Mesh as compute: the byte offset of this group's
     /// [`super::SLOT_MESH_OUT`] slot (made in the entry block).
     mesh_base: Option<V>,
+    index_store_block: Option<usize>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -3786,7 +3902,7 @@ impl<'a> Lower<'a> {
                 topology: ms.topology,
             });
             s.mesh_vs = MESH_PASS.get() == MeshPass::Vertex;
-            s.mesh_index_only = MESH_PASS.get() == MeshPass::Indices;
+            s.mesh_index_only = matches!(MESH_PASS.get(), MeshPass::Indices | MeshPass::SingleWrite | MeshPass::DepthIndices(_));
             if s.mesh_index_only {
                 let mut layout = super::shader::MeshOut::new(ms.max_vertices, ms.max_primitives, &[], &[]);
                 // A dense R32_UINT index buffer, three absolute vertex IDs per triangle.
@@ -3965,6 +4081,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             mesh_base: None,
+            index_store_block: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -4757,6 +4874,11 @@ impl<'a> Lower<'a> {
             && self.free_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        if MESH_PASS.get().single_write()
+            && !self.index_store_block.is_some_and(|b| every_exit_stores(&self.s.m, self.s.entry, b))
+        {
+            return Err(unsupported(0, "an exit can bypass the primitive store"));
         }
         let mesh_shape = self.mesh_shape_now();
         if LANE_PAIRS.get() {
@@ -7597,6 +7719,13 @@ impl<'a> Lower<'a> {
         if self.s.mesh_vs {
             return Ok(());
         }
+        if matches!(MESH_PASS.get(), MeshPass::DepthIndices(_)) {
+            // The batch already reset IndexCount to zero. Only surviving
+            // lanes reserve space; no maximum-count update or zero-fill.
+            self.mesh_thread();
+            self.s.root_uav_handle(super::SLOT_MESH_OUT);
+            return Ok(());
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -7663,7 +7792,13 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[out, code, byte, iu, iu, count]);
             self.end_guarded(at, &[]);
         }
-        self.mesh_pre_cull(mesh, p, false);
+        if MESH_PASS.get().single_write() {
+            if threads != mesh.max_primitives || self.s.threads != Some([threads, 1, 1]) {
+                return Err("single write requires one primitive slot per lane");
+            }
+        } else {
+            self.mesh_pre_cull(mesh, p, false);
+        }
         if self.mesh_mode.counts() && self.mesh_plan.is_none() {
             self.mesh_fallback_group();
         }
@@ -7770,6 +7905,72 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Add, at, column)
     }
 
+    /// Append the visible depth triangles of this wave to the existing
+    /// DrawIndexed argument. One atomic per nonempty wave. Group order may
+    /// change, so the host selects this only for order-independent depth.
+    fn append_depth_indices(&mut self, culled: V, indices: [V; 3], backed: u32) {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let zero = self.s.m.i32(0);
+        let group = self.s.op(c, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        // Bound by the original dense ordinal, before reserving space.
+        // This preserves the same prefix even when only part of the last
+        // group fits. The backing may be smaller than the virtual slot.
+        let layout = self.s.mesh_compute.as_ref().expect("index layout");
+        let capacity = backed.saturating_sub(super::shader::MESH_OUT_HEADER) / 12;
+        let capacity = capacity.min(layout.groups_cap() * layout.max_primitives);
+        let width = self.s.m.i32(layout.max_primitives);
+        let lane = self.mesh_thread();
+        let first = self.s.m.bin(c, Bin::Mul, group, width);
+        let ordinal = self.s.m.bin(c, Bin::Add, first, lane);
+        let limit = self.s.m.i32(capacity);
+        let mut live = self.s.m.cmp(c, pred::IULT, ordinal, limit);
+        // The layout is one-dimensional. Duplicate Y/Z planes must
+        // never append past the reserved window of this command.
+        for dim in [1, 2] {
+            let dim = self.s.m.i32(dim);
+            let plane = self.s.op(c, "groupId.i32", Attr::ReadNone, i32t, 94, &[dim]);
+            let first_plane = self.s.m.cmp(c, pred::EQ, plane, zero);
+            live = self.s.m.bin(c, Bin::And, live, first_plane);
+        }
+        let yes = self.s.m.bool(true);
+        let keep = self.s.m.bin(c, Bin::Xor, culled, yes);
+        live = self.s.m.bin(c, Bin::And, live, keep);
+        // Equal indices describe an empty triangle under normal rasterization.
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let distinct = self.s.m.cmp(c, pred::NE, indices[i], indices[j]);
+            live = self.s.m.bin(c, Bin::And, live, distinct);
+        }
+        let visible = self.begin_guarded(Some(live));
+        let c = self.cur;
+        let rank = self.s.op(c, "wavePrefixOp", Attr::NoUnwind, i32t, 136, &[yes]);
+        let count = self.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[yes]);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let three = self.s.m.i32(3);
+        let width = self.s.m.bin(c, Bin::Mul, count, three);
+        let out = self.s.root_uav_handle(super::SLOT_MESH_OUT);
+        let iu = self.s.m.undef(i32t);
+        let leader = self.begin_guarded(Some(first));
+        let start = self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78,
+            &[out, zero, zero, iu, iu, width]);
+        let start = self.end_guarded(leader, &[(start, zero)])[0];
+        let c = self.cur;
+        let start = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[start]);
+        let local = self.s.m.bin(c, Bin::Mul, rank, three);
+        let word = self.s.m.bin(c, Bin::Add, start, local);
+        let four = self.s.m.i32(4);
+        let offset = self.s.m.bin(c, Bin::Mul, word, four);
+        let header = self.s.m.i32(super::shader::MESH_OUT_HEADER);
+        let address = self.s.m.bin(c, Bin::Add, offset, header);
+        // The original absolute IDs still select the same vertices in the hybrid VS.
+        let stride = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+        let base = self.s.m.bin(c, Bin::Mul, group, stride);
+        let ids = indices.map(|i| self.s.m.bin(c, Bin::Add, base, i));
+        self.store_index_triangle(address, ids);
+        self.end_guarded(visible, &[]);
+    }
+
     fn mesh_index_triangle(&mut self, index: V, corners: [V; 3]) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -7782,12 +7983,27 @@ impl<'a> Lower<'a> {
         let at = self.s.m.bin(c, Bin::Mul, index, bytes);
         let slot = self.mesh_base();
         let address = self.s.m.bin(c, Bin::Add, slot, at);
+        self.store_index_triangle(address, ids);
+    }
+
+    fn store_index_triangle(&mut self, address: V, ids: [V; 3]) {
+        let c = self.cur;
         let out = self.s.root_uav_handle(super::SLOT_MESH_OUT);
         let unused = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(7);
         let align = self.s.m.i32(4);
         self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
             &[out, address, unused, ids[0], ids[1], ids[2], unused, mask, align]);
+    }
+
+    fn store_packed_indices(&mut self, flat: V, x: V, culled: V) {
+        // Match validation, including optional edge-flag mode.
+        let mask = super::corner_index_mask();
+        let fields = self.s.m.i32(mask | (mask << 10) | (mask << 20));
+        let packed = self.s.m.bin(self.cur, Bin::And, x, fields);
+        let zero = self.s.m.i32(0);
+        let packed = self.s.m.select(self.cur, culled, zero, packed);
+        self.mesh_out_indices(flat, packed);
     }
 
     /// Keep the export's three 10-bit fields together. Zero means a degenerate triangle.
@@ -16085,10 +16301,16 @@ impl<'a> Lower<'a> {
             }
             _ => guard,
         };
+        let z = self.s.m.i32(0);
+        let single = MESH_PASS.get().single_write();
+        // Inactive export: packed zero, or [base; 3] for indexed draws.
+        let (x, guard) = if single {
+            (guard.map_or(x, |g| self.s.m.select(self.cur, g, x, z)), None)
+        } else {
+            (x, guard)
+        };
         let at = self.begin_guarded(guard);
         let c = self.cur;
-        let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -16096,12 +16318,35 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        let packed_mask = if single || matches!(MESH_PASS.get(), MeshPass::DepthIndices(_)) {
+            written.and_then(|n| packed_reject_mask(n, super::corner_index_mask()))
+        } else {
+            None
+        };
+        let mut culled = if let Some(bits) = packed_mask {
+            let bits = self.s.m.i32(bits);
+            let invalid = self.s.m.bin(c, Bin::And, x, bits);
+            self.s.m.cmp(c, pred::NE, invalid, z)
+        } else {
+            self.s.m.cmp(c, pred::SLT, x, z)
+        };
+        // Full compute stores the packed word directly. A successful
+        // packed check covers all three corners, so do not generate unpack
+        // operations or run per-corner comparisons for that case.
+        if MESH_PASS.get() == MeshPass::FullSingle && packed_mask.is_some() {
+            if self.index_store_block.replace(c).is_some() {
+                return Err("multiple primitive stores in a single-write shader");
+            }
+            self.store_packed_indices(flat, x, culled);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(super::corner_index_mask()));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
+            if let Some(n) = written.filter(|_| packed_mask.is_none()) {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
@@ -16112,16 +16357,16 @@ impl<'a> Lower<'a> {
         // count is culled (live), or counted (verify).
         let culled = self.mesh_check_primitive(flat, culled, indices);
         let c = self.cur;
-        if self.s.mesh_index_only {
+        if single && self.index_store_block.replace(c).is_some() {
+            return Err("multiple primitive stores in a single-write shader");
+        }
+        if let MeshPass::DepthIndices(backed) = MESH_PASS.get() {
+            self.append_depth_indices(culled, indices, backed);
+        } else if self.s.mesh_index_only {
             let corners = indices.map(|i| self.s.m.select(c, culled, z, i));
             self.mesh_index_triangle(flat, corners);
         } else if self.s.mesh_compute.is_some() {
-            // Match the index mask used for validation above, including edge flag mode.
-            let mask = super::corner_index_mask();
-            let fields = self.s.m.i32(mask | (mask << 10) | (mask << 20));
-            let packed = self.s.m.bin(c, Bin::And, x, fields);
-            let packed = self.s.m.select(c, culled, z, packed);
-            self.mesh_out_indices(flat, packed);
+            self.store_packed_indices(flat, x, culled);
         } else {
             let corners = indices.map(|i| self.s.m.select(c, culled, z, i));
             let mut args = vec![flat];

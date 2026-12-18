@@ -96,6 +96,24 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    /// Triangle order is immaterial only for pure depth min/max. Stencil,
+    /// wireframe, conservative rasterization and color outputs retain order.
+    fn depth_reduction(&self) -> bool {
+        self.targets.NumRenderTargets == 0
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && matches!(self.depth.DepthFunc, D3D12_COMPARISON_FUNC_LESS | D3D12_COMPARISON_FUNC_LESS_EQUAL
+                | D3D12_COMPARISON_FUNC_GREATER | D3D12_COMPARISON_FUNC_GREATER_EQUAL)
+            && !self.depth.StencilEnable.as_bool()
+            && !self.depth_bounds
+            && self.rasterizer.FillMode == D3D12_FILL_MODE_SOLID
+            && self.rasterizer.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+            && self.rasterizer.ForcedSampleCount == 0
+            && self.samples.Count == 1
+            && !self.blend.AlphaToCoverageEnable.as_bool()
+    }
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
@@ -784,6 +802,8 @@ pub(crate) struct MeshCompute {
     /// The CS emits a dense index list and the VS evaluates vertex attributes.
     pub(crate) indexed: bool,
     pub(crate) cs: HostPipeline,
+    /// Optional, for draw headers initialized by the indirect batch only.
+    pub(crate) depth_indices: Option<Box<HostPipeline>>,
     pub(crate) layout: larp_shader::emit::MeshOut,
 }
 
@@ -1615,15 +1635,31 @@ impl HostPipeline {
             samples: g.samples,
             described: OnceLock::new(),
         };
-        let make = |(cs, vs, layout): super::MeshPair, indexed| {
+        let make = |(cs, vs, layout): super::MeshPair, indexed: bool| {
             let compute = HostPipeline::new(&[cs], None, false)?;
+            // Keep the ordinary PSO for direct dispatches, open queries and
+            // incompatible shaders. Build the optional CS before the graphics
+            // pipeline so the warm manifest still records the graphics blob.
+            let depth_indices = if indexed && !quad && g.depth_reduction()
+                && crate::mesh_fallback::compact_depth()
+                && ps.is_none_or(|pixel| pixel.translated().is_some_and(|p| {
+                    !p.replaced && !p.stores && !p.stores_images && !p.stores_by_address
+                        && larp_shader::emit::depth_cutout_compatible(&p.host.dxil)
+                }))
+            {
+                ms.compact_depth_indices(&layout)
+                    .and_then(|cs| HostPipeline::new(&[cs], None, false))
+                    .map(Box::new)
+            } else {
+                None
+            };
             let mut stages = vec![vs];
             stages.extend(ps.cloned());
             let mut graphics = HostPipeline::new(&stages, Some(&state), quad)?;
             graphics.mesh = true;
             graphics.name = format!("{shaders:?}").into();
             graphics.mesh_compute = Some(Box::new(MeshCompute {
-                cs: compute, layout, indexed,
+                cs: compute, depth_indices, layout, indexed,
             }));
             Some(graphics)
         };
@@ -1642,7 +1678,20 @@ impl HostPipeline {
             }
             tracing::warn!(shader = %ms.hash, "hybrid mesh: pipeline refused, retrying full compute");
         }
-        let Some(pair) = ms.mesh_fallback(ps.map(|p| &**p)) else {
+        if crate::mesh_fallback::fast()
+            && let Some(pair) = ms.mesh_fallback(ps.map(|p| &**p), true)
+        {
+            if let Some(graphics) = make(pair, false) {
+                static FIRST_FAST: std::sync::Once = std::sync::Once::new();
+                FIRST_FAST.call_once(|| tracing::info!(shader = %ms.hash, "mesh fallback: fast vertex path active"));
+                return Some(graphics);
+            }
+            if super::blobs::passed_over() {
+                return None;
+            }
+            tracing::warn!(shader = %ms.hash, "fast mesh vertex pipeline refused, retrying standard path");
+        }
+        let Some(pair) = ms.mesh_fallback(ps.map(|p| &**p), false) else {
             return refuse("a mesh program that does not run as compute", shaders);
         };
         let graphics = make(pair, false)?;
@@ -2289,6 +2338,34 @@ mod tests {
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
+    }
+
+    #[test]
+    fn only_order_independent_depth_can_compact() {
+        let mut g = GraphicsState::default();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        g.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+        g.samples.Count = 1;
+        for func in [D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_GREATER_EQUAL] {
+            g.depth.DepthFunc = func;
+            assert!(g.depth_reduction());
+        }
+        g.depth.StencilEnable = true.into();
+        assert!(!g.depth_reduction());
+        g.depth.StencilEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        assert!(!g.depth_reduction());
+        g.targets.NumRenderTargets = 0;
+        g.samples.Count = 4;
+        assert!(!g.depth_reduction());
+        g.samples.Count = 1;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        assert!(!g.depth_reduction());
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!g.depth_reduction());
     }
 
     #[test]

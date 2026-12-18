@@ -106,6 +106,9 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// set and not 0).
 #[inline(always)]
 pub(crate) fn times() -> bool {
+    if cfg!(feature = "quiet") {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;

@@ -178,6 +178,7 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(not(feature = "quiet"))]
     larp_core::logging::init();
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");

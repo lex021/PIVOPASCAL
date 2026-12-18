@@ -1539,6 +1539,9 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
     while let Some(&(flown, since)) = p.flying.front() {
@@ -2107,6 +2110,7 @@ pub(crate) struct HostList {
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
+    hudless: AtomicU64,
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
@@ -2814,6 +2818,9 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
+    if cfg!(feature = "quiet") {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
 }
@@ -3335,6 +3342,41 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
 }
 "#;
 
+// Each warp handles its own range. The CPU plan has already resolved
+// overlaps. Never read or overwrite bytes between two disjoint ranges.
+const HEAP_SCATTER_PAIRED: &str = r#"
+cbuffer Params : register(b0) {
+    uint base_entry;
+    uint end_entry;
+};
+ByteAddressBuffer entries : register(t0);
+ByteAddressBuffer src : register(t1);
+RWByteAddressBuffer dst : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint idx = base_entry + (gid.x << 1) + (tid >> 5);
+    if (idx >= end_entry) return;
+    uint3 e = entries.Load3(idx << 4);
+    uint lane = tid & 31u;
+    uint words = e.z;
+    // Large, aligned ranges use 128-bit transfers. Leave the last
+    // 0..3 words and unaligned ranges to the scalar loop.
+    uint wide = 0u;
+    if (words >= 128u && ((e.x | e.y) & 15u) == 0u) {
+        wide = words & ~3u;
+        for (uint i = lane << 2; i < wide; i += 128u) {
+            uint off = i << 2;
+            dst.Store4(e.y + off, src.Load4(e.x + off));
+        }
+    }
+    for (uint j = wide + lane; j < words; j += 32u) {
+        uint off = j << 2;
+        dst.Store(e.y + off, src.Load(e.x + off));
+    }
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ScatterEntry {
@@ -3390,6 +3432,7 @@ struct ScatterBuf {
 }
 
 struct HeapScatter {
+    entries_per_group: u32,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     bufs: Mutex<Vec<ScatterBuf>>,
@@ -3407,9 +3450,9 @@ fn heap_scatter_on() -> bool {
 
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
-        let made = (|| -> windows::core::Result<Self> {
+        let make = |source: &str, entries_per_group: u32| -> windows::core::Result<Self> {
             use windows::core::s;
-            let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+            let bytes = compile(source, s!("main"), s!("cs_5_1"))?;
             let root = root_signature_from_params(
                 &host.device,
                 &[
@@ -3431,6 +3474,7 @@ impl HeapScatter {
                 })?;
                 let fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 Ok(Self {
+                    entries_per_group,
                     root,
                     pso,
                     bufs: Mutex::new(Vec::new()),
@@ -3439,10 +3483,18 @@ impl HeapScatter {
                     waited: AtomicU64::new(0),
                 })
             }
-        })();
+        };
+        let paired = cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+            && larp_shader::emit::host_max_wave() == 32
+            && std::env::var("LARP_HEAP_SCATTER_PAIRED").as_deref() != Ok("0");
+        let made = if paired {
+            make(HEAP_SCATTER_PAIRED, 2).or_else(|_| make(HEAP_SCATTER_HLSL, 1))
+        } else {
+            make(HEAP_SCATTER_HLSL, 1)
+        };
         match made {
             Ok(s) => {
-                tracing::info!("heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
+                tracing::info!(entries_per_group = s.entries_per_group, "heap scatter: compute shader ready (replaces batched CopyBufferRegion for fed heap)");
                 Some(s)
             }
             Err(e) => {
@@ -7087,6 +7139,7 @@ impl Host {
                 used_lately_wanted: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                hudless: AtomicU64::new(0),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 twins: Mutex::default(),
@@ -7131,6 +7184,9 @@ impl Host {
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
+        if cfg!(feature = "quiet") && crate::overlay::perf::full_session().is_none() {
+            return None;
+        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -7555,15 +7611,25 @@ impl Host {
         let plan = copy_stream::prepare(copies.len(), upload);
         let mut sources = FastMap::default();
         let mut groups: Vec<(&ID3D12Resource, Vec<ScatterEntry>)> = Vec::new();
+        let mut previous_source: Option<(usize, usize)> = None;
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
         plan.emit(upload, |index, at, offset, len| {
             let source = copies[index].from;
-            let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
-                let group = groups.len();
-                groups.push((source, Vec::new()));
-                group
-            });
+            // Consecutive uploads usually live in the same staging buffer.
+            let key = source.as_raw() as usize;
+            let group = match previous_source {
+                Some((last, group)) if last == key => group,
+                _ => {
+                    let group = *sources.entry(key).or_insert_with(|| {
+                        let group = groups.len();
+                        groups.push((source, Vec::new()));
+                        group
+                    });
+                    previous_source = Some((key, group));
+                    group
+                }
+            };
             let entries = &mut groups[group].1;
             let mut done = 0;
             while done < len {
@@ -7615,10 +7681,12 @@ impl Host {
                     list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
                     let mut dispatched = 0;
                     while dispatched < count {
-                        let chunk = (count - dispatched).min(65_535);
-                        let constants = [base + dispatched, base + count];
+                        let chunk = (count - dispatched).min(65_535 * scatter.entries_per_group);
+                        // Absolute exclusive end, so an odd final warp cannot consume
+                        // the first entry belonging to a different source buffer.
+                        let constants = [base + dispatched, base + dispatched + chunk];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(chunk, 1, 1);
+                        list.Dispatch(chunk.div_ceil(scatter.entries_per_group), 1, 1);
                         dispatched += chunk;
                     }
                     entry = end;
@@ -10353,6 +10421,17 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
+        if crate::poolheap::reset_due() {
+            // A frame count alone says nothing about GPU completion. Drain
+            // both queues once per reset, under the submission lock, before
+            // touching descriptors or starting this submission. No pool,
+            // view or slot lock is held while waiting for the relay.
+            self.settle(&mut submitted, WHY_SYNC);
+            if let Some(keys) = crate::poolheap::reset_views() {
+                let slots = crate::descriptor::unmake_reset_views(&keys);
+                tracing::info!(expired = keys.len(), slots, "alias pool: retired views after a frame reset");
+            }
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -10631,6 +10710,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::hudless::submitted(list.hudless.swap(0, Ordering::Relaxed));
                 lists.push(Some((*list.list).clone()));
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
@@ -11407,6 +11487,14 @@ impl Drop for HostList {
 }
 
 impl HostList {
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -11642,6 +11730,7 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        crate::hudless::discard(self.hudless.swap(0, Ordering::Relaxed));
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
@@ -12759,6 +12848,13 @@ impl HostList {
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
+            // The clamp still needs its budget. Only the diagnostic readback can go.
+            if cfg!(feature = "quiet") && let Some(local) = card {
+                drop(deferred);
+                self.zero_card_budget(local);
+                // SAFETY: the list owns the live buffer.
+                return Some(unsafe { local.GetGPUVirtualAddress() });
+            }
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
@@ -12767,6 +12863,13 @@ impl HostList {
             // the list's end copied them here): taken, then zeroed.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
+                if cfg!(feature = "quiet") {
+                    // Mapped fallback: clear the budget before every submission.
+                    for k in 0..10 {
+                        words.add(k).write_volatile(0);
+                    }
+                    return;
+                }
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
                 MESH_GROUPS[1].fetch_add(u64::from(all), Ordering::Relaxed);
@@ -12856,6 +12959,18 @@ impl HostList {
             return;
         };
         self.note_gpu_work();
+        if cfg!(feature = "quiet") {
+            // Keep the end state for the next recording without copying statistics to the CPU.
+            // SAFETY: the open list owns this buffer, in UAV state since zero_card_budget.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -13157,7 +13272,7 @@ impl HostList {
             // steps of ours): most steps are refreshes and shader-write
             // declarations, 14,000 a frame, and a clock read each was part
             // of a run's 2.3% of the submitting thread in the clock.
-            let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
+            let started = (!cfg!(feature = "quiet") && matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..)))
                 .then(std::time::Instant::now);
             let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
@@ -13330,8 +13445,12 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            if !cfg!(feature = "quiet") {
+                PREPARING[0].fetch_add(since(), Ordering::Relaxed);
+            }
+            if copied != 0 && (!cfg!(feature = "quiet") || crate::overlay::perf::full_session().is_some()) {
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -13472,22 +13591,26 @@ impl Batch {
             if why {
                 crate::askwhy::begin();
             }
-            let started = std::time::Instant::now();
+            let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
             let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
+            let us = started.map_or(0, |t| t.elapsed().as_micros() as u64);
             #[cfg(feature = "diagnostics")]
             if why {
                 crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            if !cfg!(feature = "quiet") {
+                PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            }
+            if copied != 0 && (!cfg!(feature = "quiet") || crate::overlay::perf::full_session().is_some()) {
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
         }
         if !gathered.exact.is_empty() {
-            let started = std::time::Instant::now();
+            let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
-            let us = started.elapsed().as_micros() as u64;
+            let us = started.map_or(0, |t| t.elapsed().as_micros() as u64);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
             #[cfg(not(feature = "diagnostics"))]
@@ -13498,8 +13621,12 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            if !cfg!(feature = "quiet") {
+                PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            }
+            if copied != 0 && (!cfg!(feature = "quiet") || crate::overlay::perf::full_session().is_some()) {
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -13521,7 +13648,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
         if ahead {
-            let started = std::time::Instant::now();
+            let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
                 .iter()
@@ -13529,14 +13656,16 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Some(started) = started {
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
-            let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
+            let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
+            let before = started.map(|_| PREPARING[0].load(Ordering::Relaxed));
             #[cfg(feature = "diagnostics")]
             {
                 // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
@@ -13556,7 +13685,7 @@ impl Batch {
                         times_work[2].fetch_add(us, Ordering::Relaxed);
                     }
                 });
-                let wall = started.elapsed().as_micros() as u64;
+                let wall = started.map_or(0, |t| t.elapsed().as_micros() as u64);
                 for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                     .into_iter()
                     .enumerate()
@@ -13569,8 +13698,10 @@ impl Batch {
                 let items: Vec<_> = self.refreshes.drain(..).collect();
                 crate::shadow::wide_for_each(items, Self::update);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            if let (Some(started), Some(before)) = (started, before) {
+                let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
+                PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            }
         } else {
             for gathered in self.refreshes.drain(..) {
                 Self::update(gathered);
@@ -13607,7 +13738,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
+    if !cfg!(feature = "quiet") && crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
@@ -13877,7 +14008,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
-    if crate::regions::touches_taken(src as usize, dst.len()) {
+    if !cfg!(feature = "quiet") && crate::regions::touches_taken(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
     }
     read_title(src, dst)
@@ -14161,7 +14292,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -14344,6 +14475,7 @@ impl Plots {
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
+    panel_session: Option<u32>,
     since: std::time::Instant,
     frames: u32,
     /// Mesh counters reset on the logged report, not on each caption update.
@@ -14366,6 +14498,7 @@ impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
         Meter {
+            panel_session: None,
             since: now,
             frames: 0,
             mesh_frames: 0,
@@ -14415,6 +14548,35 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        if cfg!(feature = "quiet") {
+            // The stock F9 panel needs queue idle time and copy volume only in full
+            // mode. Never start the periodic logger, timing queries or plots here.
+            let session = crate::overlay::perf::full_session();
+            if session != self.panel_session {
+                self.panel_session = session;
+                self.frames = 0;
+                if session.is_some() {
+                    self.since = std::time::Instant::now();
+                    CARD_CLOCK_US[0].store(0, Ordering::Relaxed);
+                    PREPARING[1].store(0, Ordering::Relaxed);
+                    crate::overlay::perf::second(f64::NAN, f64::NAN);
+                }
+            } else if session.is_some() {
+                self.frames += 1;
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(self.since);
+                if elapsed >= std::time::Duration::from_secs(1) {
+                    let frames = f64::from(self.frames);
+                    let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+                    let mb = PREPARING[1].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+                    crate::overlay::perf::second(card_clock_line(frames, ms), mb);
+                    self.frames = 0;
+                    self.since = now;
+                }
+            }
+            crate::overlay::perf::frame();
+            return;
+        }
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
@@ -14892,7 +15054,8 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
-        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now) {
+        let hudless = crate::hudless::presented(texture);
+        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -14908,7 +15071,9 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                if !cfg!(feature = "quiet") {
+                    air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+                }
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
@@ -15010,7 +15175,7 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
+                let called = (!cfg!(feature = "quiet") && flown != 0).then(std::time::Instant::now);
                 if xefg {
                     crate::xefg::before_present();
                 }
@@ -15019,7 +15184,7 @@ impl Host {
                 if xefg {
                     crate::xefg::after_present();
                 }
-                if flown != 0 {
+                if let Some(called) = called {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
@@ -15786,6 +15951,20 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// Builds a resource-scoped D3D12 UAV barrier (`pResource != NULL`).
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(

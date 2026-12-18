@@ -29,8 +29,8 @@
 //! a reserved buffer instead, a slot's worth of address with half a slot of
 //! memory behind it, so a batch holds as many of them as there are windows.
 //!
-//! The buffer starts and ends each run or batch in the common state, so every
-//! list, and every run in one list, finds it there.
+//! The buffer starts and ends each list in COMMON. Consecutive batches
+//! on one list may transition the windows directly from read to write.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -49,6 +49,31 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 use crate::host::transition;
+
+/// One-time placement hint for scratch space rewritten by every batch.
+/// Only committed buffers and dedicated physical heaps are eligible.
+/// No forced residency, per-frame calls, or change to the allocation budget.
+fn prefer_local(obj: &impl Interface) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device1, ID3D12Pageable,
+    };
+    let Some(host) = crate::host::host() else { return };
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), obj.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: one live pageable on this device and one corresponding priority.
+    if let Err(error) = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(%error, "mesh scratch priority unavailable; using driver default"));
+    }
+}
+
+fn prefer_mesh_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_RESIDENCY").as_deref() == Ok("1"))
+}
 
 /// Tens of thousands of runs can be recorded per frame. Retain the fields and
 /// the shared pipeline name, and format only when a failure needs the trail.
@@ -183,6 +208,9 @@ pub(crate) fn buffer() -> Option<&'static MeshBuffer> {
                 );
                 slots = 1;
             };
+            if prefer_mesh_memory() {
+                prefer_local(&b);
+            }
             let bytes = u64::from(slots) * SLOT_BYTES;
             let batched = batch_asked();
             tracing::info!(
@@ -347,6 +375,13 @@ pub(crate) fn windows() -> Option<&'static Windows> {
                 tracing::warn!(count, mib = backed >> 20, "mesh fallback: no memory for indirect runs' windows; each takes a slot of the mesh buffer");
                 return None;
             };
+            if prefer_mesh_memory() {
+                // All spans succeeded and are held for the life of Windows.
+                // Never promote the virtual resource or a shared heap.
+                for heap in spans.iter().filter_map(crate::sparse::Span::dedicated_heap) {
+                    prefer_local(&heap);
+                }
+            }
             // SAFETY: live buffers.
             let vas: Vec<u64> = parts.iter().map(|p| unsafe { p.resource().GetGPUVirtualAddress() }).collect();
             tracing::info!(
@@ -387,7 +422,66 @@ pub(crate) const BATCH_BYTES: usize = 7;
 pub(crate) const BATCH_LARGEST: usize = 8;
 /// Runs of the hybrid path drawn indexed.
 pub(crate) const INDEXED: usize = 9;
-pub(crate) const WHY_FIRST: usize = 10;
+pub(crate) const GUARDED: usize = 10;
+pub(crate) const WHY_FIRST: usize = 11;
+
+/// Preserve the ordinary zero-fill for shaders without a proven final store.
+pub(crate) fn single_write() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+        && *ON.get_or_init(|| !turned_off("LARP_MESH_SINGLE_WRITE"))
+}
+
+/// Specialize before the first allocation, without creating any resources
+/// on pipeline workers. The batch also checks its actual backing at use.
+pub(crate) fn compact_bytes() -> u32 {
+    static BYTES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if windows_asked() == 0 { SLOT_BYTES as u32 } else { (window_mib_asked() << 20) as u32 }
+    })
+}
+
+/// Independent of the dispatch-count experiment. The sampler reads dense
+/// group counts, so it always uses the unmodified producer.
+pub(crate) fn compact_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+        && larp_shader::emit::host_max_wave() == 32
+        && *ON.get_or_init(|| !turned_off("LARP_MESH_COMPACT_DEPTH"))
+}
+
+/// Only carry the reserved windows over a capacity flush. The caller has
+/// already checked the next indirect command and will push it on this list.
+pub(crate) fn chain_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "quiet") && !turned_off("LARP_MESH_CHAIN_WINDOWS"))
+}
+
+/// The experimental route is selectable without changing the user profile.
+pub(crate) fn fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_FAST").as_deref() == Ok("1"))
+}
+
+/// D3D12 clamps count to MaxCommandCount=1. For a single uncounted
+/// dispatch its X argument is already a 0/positive predicate. Never
+/// replace the game's own count. No CPU readback or additional dispatch.
+pub(crate) fn gate<'a, T>(
+    arguments: &'a T,
+    offset: u64,
+    count: Option<(&'a T, u64)>,
+    enabled: bool,
+) -> Option<(&'a T, u64)> {
+    count.or_else(|| enabled.then_some((arguments, offset)))
+}
+
+#[test]
+fn indirect_gate_only_uses_x_when_there_is_no_count() {
+    assert_eq!(gate(&1, 44, None, true), Some((&1, 44)));
+    assert_eq!(gate(&1, 44, None, false), None);
+    assert_eq!(gate(&1, 44, Some((&2, 8)), true), Some((&2, 8)));
+    assert_eq!(gate(&1, 44, Some((&2, 8)), false), Some((&2, 8)));
+}
 
 /// What a batch's flush was called for, as `crate::draw::State::flush_mesh_batch_for`
 /// is told: the index into [`WHY`].
@@ -427,11 +521,17 @@ pub(crate) const WHY: [&str; 13] = [
 
 /// `n` more of [`COUNTS`]' `what`.
 pub(crate) fn count(what: usize, n: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
 }
 
 /// [`COUNTS`]' `what` at least `n`.
 pub(crate) fn count_most(what: usize, n: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     COUNTS[what].fetch_max(n, Ordering::Relaxed);
 }
 
@@ -463,6 +563,9 @@ pub(crate) fn counts_text(frames: f64) -> String {
     }
     if indirect > 0 {
         s.push_str(&format!(", {:.1} of indirect dispatches", per(indirect)));
+    }
+    if counts[GUARDED] != 0 {
+        s.push_str(&format!(", {:.1} dispatches gated by X", per(counts[GUARDED])));
     }
     if empty > 0 {
         s.push_str(&format!(", {:.1} batches with no draw", per(empty)));
@@ -498,12 +601,14 @@ pub(crate) fn counts_text(frames: f64) -> String {
 /// (`crate::mesh_headers`), as they are unless it cannot be recorded.
 ///
 /// # Safety
-/// An open list; the buffer (and the windows) live and in the common state.
+/// An open list, buffer in COMMON, windows in windows_before. A capacity
+/// flush on this same list may have left the windows in their read state.
 pub(crate) unsafe fn batch_begin(
     host_list: &crate::host::HostList,
     b: Option<&MeshBuffer>,
     w: Option<&Windows>,
     headers: &[(u64, u32, bool)],
+    windows_before: D3D12_RESOURCE_STATES,
 ) -> bool {
     let list: &ID3D12GraphicsCommandList7 = &host_list.list7;
     let common = D3D12_RESOURCE_STATE_COMMON;
@@ -517,14 +622,25 @@ pub(crate) unsafe fn batch_begin(
             return false;
         }
         let unordered_all = || {
-            let mut barriers = w.map_or_else(Default::default, |w| w.transitions(common, unordered));
+            let mut barriers = w.map_or_else(Default::default, |w| w.transitions(windows_before, unordered));
             barriers.extend(b.map(|b| transition(&b.resource, common, unordered)));
             list.ResourceBarrier(&barriers);
         };
         if crate::mesh_headers::write(host_list, headers, unordered_all) {
-            // The runs' groups add to them.
-            let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-            list.ResourceBarrier(&[wait]);
+            // Only the indirect headers are touched by this kernel. With
+            // windows, direct runs use another resource and never touch them.
+            if fast() {
+                if let Some(w) = w {
+                    let waits: smallvec::SmallVec<[_; 2]> =
+                        w.parts.iter().map(|p| crate::host::uav_barrier_for(p.resource())).collect();
+                    list.ResourceBarrier(&waits);
+                } else {
+                    list.ResourceBarrier(&[crate::host::uav_barrier_for(&b.expect("headers in mesh buffer").resource)]);
+                }
+            } else {
+                let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+                list.ResourceBarrier(&[wait]);
+            }
             return true;
         }
         let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = headers
@@ -537,7 +653,7 @@ pub(crate) unsafe fn batch_begin(
             .collect();
         match w {
             Some(w) => {
-                let mut barriers = w.transitions(common, dest);
+                let mut barriers = w.transitions(windows_before, dest);
                 if let Some(b) = b {
                     barriers.push(transition(&b.resource, common, unordered));
                 }
@@ -569,8 +685,16 @@ pub(crate) unsafe fn batch_readable(
     w: Option<&Windows>,
     indirect: bool,
     indexed: bool,
+    columns: bool,
 ) -> D3D12_RESOURCE_STATES {
-    let shader = read_state(indexed);
+    // Hybrid-only batches never fetch vertex columns from the buffer.
+    // The title vertex shader gets the absolute vertex ID from the IA.
+    // Mixed batches retain both read bits until their last draw.
+    let shader = if indexed && !columns {
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_INDEX_BUFFER
+    } else {
+        read_state(indexed)
+    };
     let headers = shader | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     // SAFETY: as the caller promises.
@@ -607,7 +731,8 @@ pub(crate) unsafe fn batch_readable(
 /// copy source state.
 ///
 /// # Safety
-/// An open list; the buffer live and in state `from`.
+/// An open list; the buffer live and in state `from`. If carrying windows,
+/// the next batch must consume those same windows on this list.
 pub(crate) unsafe fn batch_end(
     list: &ID3D12GraphicsCommandList,
     b: Option<&MeshBuffer>,
@@ -615,6 +740,7 @@ pub(crate) unsafe fn batch_end(
     indirect: bool,
     from: D3D12_RESOURCE_STATES,
     samples: &[Sample],
+    carry_windows: bool,
 ) {
     let common = D3D12_RESOURCE_STATE_COMMON;
     let headers = from | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -622,6 +748,13 @@ pub(crate) unsafe fn batch_end(
     unsafe {
         // The windows, with the batch's indirect runs in them: sampled from there, else back.
         if let (true, Some(w)) = (indirect, w) {
+            if carry_windows {
+                debug_assert!(samples.is_empty());
+                if let Some(b) = b {
+                    list.ResourceBarrier(&[transition(&b.resource, from, common)]);
+                }
+                return;
+            }
             let sample = (!samples.is_empty()).then(sampler).flatten();
             let target = if sample.is_some() { D3D12_RESOURCE_STATE_COPY_SOURCE } else { common };
             let mut barriers = w.transitions(headers, target);
@@ -727,6 +860,9 @@ pub(crate) struct Sampler {
 /// The sampler of indirect runs' group counts, made at the first ask;
 /// `None` without a host or with batches off.
 pub(crate) fn sampler() -> Option<&'static Sampler> {
+    if cfg!(feature = "quiet") {
+        return None;
+    }
     static SAMPLER: std::sync::OnceLock<Option<Sampler>> = std::sync::OnceLock::new();
     SAMPLER
         .get_or_init(|| {
@@ -883,9 +1019,13 @@ pub(crate) fn header_len(indexed: bool) -> usize {
     if indexed { 5 } else { 4 }
 }
 
-/// Where the draw of a batched indirect run takes its count of commands from: its group count, in
-/// its header (the draw's arguments, at `at`), so a run with no group draws no command. (The draw's
-/// count buffer is the dispatch's own result.)
+/// A/B switch for the old predicated DRAW only. Never change the game's DISPATCH count.
+pub(crate) fn draw_reference() -> bool {
+    static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REFERENCE.get_or_init(|| std::env::var("LARP_MESH_DRAW_REFERENCE").as_deref() == Ok("1"))
+}
+
+/// The reference path predicates its single DRAW on a field already in its arguments.
 pub(crate) fn count_at(indexed: bool, at: u64) -> u64 {
     if indexed { at } else { at + 4 }
 }
@@ -916,6 +1056,20 @@ fn draw_headers_start_empty_and_keep_the_fixed_argument() {
     assert_eq!(draw_header(32, false)[..header_len(false)], [96, 0, 0, 0]);
     assert_eq!(draw_header(32, true)[..header_len(true)], [0, 1, 0, 0, 0]);
     assert_ne!(read_state(false), read_state(true));
+}
+
+#[test]
+fn empty_indirect_draws_emit_no_vertices_with_or_without_the_predicate() {
+    for indexed in [false, true] {
+        let field = ((count_at(indexed, 512) - 512) / 4) as usize;
+        for groups in [0, 1, 2, 255, 65535] {
+            let mut args = draw_header(32, indexed);
+            args[field] = if indexed { 96 * groups } else { groups };
+            let vertices = u64::from(args[0]) * u64::from(args[1]);
+            assert_eq!(vertices, 96 * u64::from(groups));
+            assert_eq!(vertices, vertices * u64::from(args[field].min(1)));
+        }
+    }
 }
 
 #[test]

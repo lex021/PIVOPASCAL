@@ -970,10 +970,10 @@ impl State {
 
     fn written_at(base: usize, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
-        let started = std::time::Instant::now();
+        let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         let written = f(base + page as usize * PAGE, PAGE << order);
         add(IN_FLIGHT_ASKS, 1);
-        add(IN_FLIGHT_NS, started.elapsed().as_nanos() as u64);
+        add(IN_FLIGHT_NS, started.map_or(0, |t| t.elapsed().as_nanos() as u64));
         written
     }
 
@@ -1062,11 +1062,11 @@ impl State {
     fn commit(&self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
+        let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        add(SYSTEM_NS, started.map_or(0, |t| t.elapsed().as_nanos() as u64));
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -1088,12 +1088,12 @@ impl State {
             return false;
         }
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
-        let started = std::time::Instant::now();
+        let started = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle_for_take`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        add(SYSTEM_NS, started.map_or(0, |t| t.elapsed().as_nanos() as u64));
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -1872,7 +1872,10 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
-    FRAME[i].fetch_add(n, Relaxed);
+    // Unit tests also use these counters to check memory reclamation.
+    if cfg!(test) || !cfg!(feature = "quiet") {
+        FRAME[i].fetch_add(n, Relaxed);
+    }
 }
 // ---------------------------------------------------------------------------
 // The streaming pressure's figures and the elastic budget.

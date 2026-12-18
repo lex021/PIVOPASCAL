@@ -2473,6 +2473,9 @@ mod state {
 }
 
 fn count_draw() {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
@@ -2523,7 +2526,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if ran || cfg!(feature = "quiet") {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2558,6 +2561,9 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

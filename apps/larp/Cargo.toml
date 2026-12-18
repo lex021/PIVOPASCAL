@@ -32,6 +32,8 @@ tracing.workspace = true
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 
 [features]
+# Release build for uninstrumented play, without logging or the performance HUD.
+quiet = ["larp-gpu/quiet"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

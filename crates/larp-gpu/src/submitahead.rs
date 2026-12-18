@@ -170,6 +170,9 @@ static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 // Skip timestamps and statistics on quiet launches. The queue protocol is independent of telemetry.
 fn telemetry() -> bool {
+    if cfg!(feature = "quiet") {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| !std::env::var("LARP_LOG").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off")))
 }
@@ -179,6 +182,9 @@ pub(crate) fn timestamp() -> Option<Instant> {
 }
 
 fn add(i: usize, n: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     STATS[i].fetch_add(n, Relaxed);
 }
 

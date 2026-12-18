@@ -73,6 +73,8 @@ pub(crate) struct Shader {
     /// The hybrid mesh path's index generator and vertex program ([`hybrid_wanted`]). The
     /// original translation remains available if either PSO fails or a pixel shader needs corners.
     hybrid: OnceLock<Option<Box<MeshPair>>>,
+    /// Optional index-only translation, never stored as the general mesh shader.
+    depth_indices: OnceLock<Option<Arc<Shader>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
@@ -141,6 +143,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 hybrid: OnceLock::new(),
+                depth_indices: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
@@ -384,7 +387,8 @@ impl Shader {
         if full.replaced || full.stores || full.stores_by_address || full.stores_images || !layout.primitive_at.is_empty() {
             return None;
         }
-        let (cs, vs) = match larp_shader::emit::hybrid_mesh(&self.container) {
+        let single = crate::mesh_fallback::single_write();
+        let (cs, vs) = match larp_shader::emit::hybrid_mesh_indices(&self.container, single) {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::debug!(shader = %self.hash, error = %e, "hybrid mesh: using full compute");
@@ -392,9 +396,16 @@ impl Shader {
             }
         };
         let indices = cs.mesh_out.clone()?;
-        let stage = |kind: &'static str, host| Arc::new(Shader {
-            stage: kind,
-            hash: format!("{}.hybrid.{kind}", self.hash),
+        let producer = if single { "single_write" } else { "compute" };
+        Some((self.hybrid_stage(full, "compute", producer, cs), self.hybrid_stage(full, "vertex", "vertex", vs), indices))
+    }
+
+    fn hybrid_stage(
+        &self, full: &Translated, stage: &'static str, variant: &str, host: larp_shader::emit::HostShader,
+    ) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: format!("{}.hybrid.{variant}", self.hash),
             ambient: self.ambient,
             cull: self.cull,
             container: Vec::new(),
@@ -411,9 +422,20 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            depth_indices: OnceLock::new(),
             quad: OnceLock::from(None),
-        });
-        Some((stage("compute", cs), stage("vertex", vs), indices))
+        })
+    }
+
+    fn compact_depth_indices(&self, layout: &larp_shader::emit::MeshOut) -> Option<Arc<Shader>> {
+        self.depth_indices.get_or_init(|| {
+            let full = self.translated()?;
+            let cs = larp_shader::emit::hybrid_depth_indices(&self.container, crate::mesh_fallback::compact_bytes()).ok()?;
+            if cs.mesh_out.as_ref() != Some(layout) {
+                return None;
+            }
+            Some(self.hybrid_stage(full, "compute", "depth_indices", cs))
+        }).clone()
     }
 
     fn indexed_mesh(&self, ps: Option<&Shader>) -> Option<MeshPair> {
@@ -436,7 +458,7 @@ impl Shader {
     /// it wrote in front of the pixel shader `ps` (its stand-ins for barycentrics written there),
     /// with the layout both use. None when the program did not translate as compute or the
     /// vertex shader cannot be made (logged).
-    pub(crate) fn mesh_fallback(&self, ps: Option<&Shader>) -> Option<(Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut)> {
+    pub(crate) fn mesh_fallback(&self, ps: Option<&Shader>, fast: bool) -> Option<(Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut)> {
         let t = self.translated()?;
         let layout = t.host.mesh_out.clone()?;
         let cs = Arc::new(Shader {
@@ -458,10 +480,19 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            depth_indices: OnceLock::new(),
             quad: OnceLock::from(None),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| &t.host.dxil[..]);
-        let dxil = match larp_shader::emit::mesh_vs(&layout, ps_dxil) {
+        let translate = if fast {
+            if ps.is_some() && ps_dxil.is_none() {
+                return None;
+            }
+            larp_shader::emit::mesh_vs_fast
+        } else {
+            larp_shader::emit::mesh_vs
+        };
+        let dxil = match translate(&layout, ps_dxil) {
             Ok(dxil) => dxil,
             Err(e) => {
                 tracing::warn!(error = %e, shader = %self.hash, "mesh fallback: no pass-through vertex shader for a mesh program");
@@ -487,7 +518,7 @@ impl Shader {
         };
         let vs = Arc::new(Shader {
             stage: "vertex",
-            hash: format!("{}.vs", self.hash),
+            hash: if fast { format!("{}.fast.vs", self.hash) } else { format!("{}.vs", self.hash) },
             ambient: None,
             cull: false,
             container: Vec::new(),
@@ -504,6 +535,7 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            depth_indices: OnceLock::new(),
             quad: OnceLock::from(None),
         });
         Some((cs, vs, layout))
@@ -582,6 +614,9 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
 fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+    if cfg!(feature = "quiet") {
+        return cell.get_or_init(init).as_ref();
+    }
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -649,6 +684,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         hybrid: OnceLock::new(),
+        depth_indices: OnceLock::new(),
         quad: OnceLock::new(),
     }))
 }
@@ -694,6 +730,10 @@ fn translate(
     }
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if programs.iter().any(|p| p.stage == larp_shader::HwStage::Ms)
+        && larp_shader::emit::mesh_as_compute() && crate::mesh_fallback::single_write()
+    {
+        crate::shader_cache::mesh_single_write(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };

@@ -52,7 +52,9 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 28] = [
+    "LARP_MESH_CHAIN_WINDOWS",
+    "LARP_HEAP_SCATTER_PAIRED",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -481,6 +483,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    if larp_shader::emit::mesh_as_compute() {
+        hash.update(&[u8::from(crate::mesh_fallback::single_write()), u8::from(crate::mesh_fallback::compact_depth())]);
+        if crate::mesh_fallback::compact_depth() {
+            hash.update(&crate::mesh_fallback::compact_bytes().to_le_bytes());
+        }
+    }
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
         hash.update(&(name.len() as u64).to_le_bytes());

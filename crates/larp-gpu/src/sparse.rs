@@ -431,6 +431,25 @@ impl Drop for Sparse {
 }
 
 impl Span {
+    /// Only expose a heap occupied in full by a single chunk. Changes to
+    /// residency priority must never affect unrelated suballocations.
+    pub(crate) fn dedicated_heap(&self) -> Option<ID3D12Heap> {
+        if self.first != self.last {
+            return None;
+        }
+        let (heap, bytes) = {
+            let r = registry();
+            let entry = r.buffers.get(&self.sparse.id)?;
+            let tiles = &entry.chunks.get(&self.first)?.tiles;
+            if tiles.at() != 0 {
+                return None;
+            }
+            (tiles.heap().clone(), entry.chunk)
+        };
+        // SAFETY: the span owns this mapping. Query outside the registry lock.
+        (unsafe { heap.GetDesc() }.SizeInBytes == bytes).then_some(heap)
+    }
+
     /// Its chunks: the buffer's id, the first and the last.
     pub(crate) fn chunks(&self) -> (u64, u32, u32) {
         (self.sparse.id, self.first, self.last)

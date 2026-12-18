@@ -366,6 +366,9 @@ static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     COUNT[what].fetch_add(n, Relaxed);
 }
 

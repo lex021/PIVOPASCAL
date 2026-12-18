@@ -240,6 +240,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// Give only the full compute producer a distinct entry. Switching back
+/// to the original stores must never return optimized shader bytecode.
+pub(crate) fn mesh_single_write(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_single_write(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-single-v1.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.

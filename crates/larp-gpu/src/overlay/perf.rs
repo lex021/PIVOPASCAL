@@ -58,6 +58,12 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Identify a full-panel session, including rapid off/on cycles between frames.
+pub(crate) fn full_session() -> Option<u32> {
+    let n = toggles();
+    (Size::of(n) == Size::Full).then_some(n)
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
@@ -87,12 +93,18 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
+    if cfg!(feature = "quiet") && Size::of(toggles()) == Size::Off {
+        return;
+    }
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Frames shown by a present beyond the one it was given: those Streamline's
 /// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {
+    if cfg!(feature = "quiet") && Size::of(toggles()) == Size::Off {
+        return;
+    }
     PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
 

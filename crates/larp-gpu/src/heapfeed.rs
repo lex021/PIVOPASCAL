@@ -725,6 +725,9 @@ const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
 
 fn count(at: usize, n: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
@@ -734,6 +737,9 @@ static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`Staging`]'s note of an upload buffer made.
 fn uploads_made(arena: bool, bytes: u64) {
+    if cfg!(feature = "quiet") {
+        return;
+    }
     let i = usize::from(!arena);
     MADE[i].fetch_add(1, Ordering::Relaxed);
     MADE[2 + i].fetch_add(bytes, Ordering::Relaxed);
@@ -1881,7 +1887,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -1924,7 +1930,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -3027,12 +3035,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let mut made = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = (!cfg!(feature = "quiet")).then(std::time::Instant::now);
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         drop(made.take());
         match want.make() {
             Some(upload) => made = Some(upload),
@@ -3040,7 +3050,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 no_upload_memory();
                 // Leave the unflushed writes buffered for the next drain.
                 let guard = feed();
-                break (guard, std::time::Instant::now());
+                break (guard, (!cfg!(feature = "quiet")).then(std::time::Instant::now));
             }
         }
     };
@@ -3054,7 +3064,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         (heap.start, heap.shadow.buffer.clone())
     });
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    if let Some(held) = held {
+        count(HELD_US, held.elapsed().as_micros() as u64);
+    }
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
