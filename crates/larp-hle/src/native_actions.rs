@@ -2225,8 +2225,11 @@ mod tests {
         struct Aligned<T>(T);
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
+        // A Windows test thread's stack can be below CONTROLS_COUNT. Keep the
+        // mock headers in the x64 image so subtracting their RVA yields a valid base.
+        static HEADERS: std::sync::Mutex<[u8; MAP + 16]> = std::sync::Mutex::new([0; MAP + 16]);
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut headers = HEADERS.lock().unwrap();
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];
