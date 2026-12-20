@@ -915,6 +915,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             }
         };
         drop(lanes);
+        if larp_gpu::pager::compact_stream_pressure() {
+            inflate_cache::shed_cold_block();
+        }
         let priority = active_priority(base, burst, adaptive, job.boost, allow_above_normal, reader);
         if priority != current && set_worker_priority(priority, burst) {
             current = priority;

@@ -744,7 +744,7 @@ impl Hosted {
                 if let Some(made) = self.early.close() {
                     return Some(made);
                 }
-                let made = self.make_texture(by);
+                let made = self.make_texture(by, false);
                 if made.is_none() {
                     NOT_MADE.fetch_add(1, Relaxed);
                 }
@@ -762,7 +762,7 @@ impl Hosted {
         if self.made.get().is_some() {
             return MadeEarly::Already;
         }
-        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
+        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread, true));
         if made == MadeEarly::Made {
             // Into `made`, unless a drain has taken it there already.
             let _ = self.texture(Maker::Thread);
@@ -786,10 +786,10 @@ impl Hosted {
         self.early_state.drained(&UNDRAINED);
     }
 
-    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+    fn make_texture(&self, by: Maker, speculative: bool) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
+        let texture = crate::resource::placed_host_texture(&self.title, speculative)?;
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
             let made = texture.GetDesc();

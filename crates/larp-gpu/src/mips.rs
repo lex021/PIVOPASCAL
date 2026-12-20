@@ -1200,7 +1200,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if crate::cardmem::pressure_level() >= 3 || crate::texevents::early_undrained().0 >= EARLY_MOST {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;

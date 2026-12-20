@@ -310,6 +310,22 @@ pub(crate) fn low_ram() -> bool {
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
 // one sample and stay lean until both commit and physical RAM recover.
+fn reserve_pressure(previous: bool, headroom: Option<(u64, u64)>, compact: bool) -> bool {
+    let reserve = if compact { 1 << 30 } else { 0 };
+    ram_pressure(previous, headroom.map(|(commit, physical)| (commit, physical.saturating_sub(reserve))))
+}
+
+#[test]
+fn compact_reserve_only_advances_physical_pressure() {
+    let gib = 1u64 << 30;
+    let sample = Some((8 * gib, 5 * gib / 2));
+    assert!(reserve_pressure(false, sample, true));
+    assert!(!reserve_pressure(false, sample, false));
+    assert!(reserve_pressure(true, Some((8 * gib, 3 * gib)), true));
+    assert!(!reserve_pressure(true, Some((3 * gib, 4 * gib)), true));
+    assert!(reserve_pressure(true, None, true));
+}
+
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
     commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
@@ -389,7 +405,9 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
-    let ram = ram_pressure(low_ram(), headroom);
+    // Start trimming spares before the OS starts aggressively reclaiming
+    // working sets. Keep the actual sample for the critical 1 GiB floor.
+    let ram = reserve_pressure(low_ram(), headroom, crate::pipeline::compact_memory());
     LOW_RAM.store(ram, Ordering::Relaxed);
     if ram {
         crate::pager::reclaim_kept();

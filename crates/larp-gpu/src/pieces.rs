@@ -214,6 +214,8 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
+    /// Last unsent write for this generation, or a ticket from a past drain.
+    last_upload: u64,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -270,6 +272,78 @@ struct Upload {
     used: u64,
 }
 
+// A piece can retire between staging and the next submission. Link only
+// writes of the very same piece, never by address (which is reusable).
+// Tickets are one based and survive drains. Cancellation is proportional
+// to this piece's pending writes, with no table scan on the producer.
+struct PendingCopies<R> {
+    copies: Vec<crate::host::CopyUp<R>>,
+    previous: Vec<u64>,
+    base: u64,
+    queued: u64,
+    cancelled: bool,
+}
+
+impl<R> Default for PendingCopies<R> {
+    fn default() -> Self {
+        Self { copies: Vec::new(), previous: Vec::new(), base: 0, queued: 0, cancelled: false }
+    }
+}
+
+impl<R> PendingCopies<R> {
+    fn push(&mut self, last: &mut u64, copy: crate::host::CopyUp<R>) {
+        self.queued += copy.len;
+        self.previous.push(*last);
+        self.copies.push(copy);
+        *last = self.base + self.copies.len() as u64;
+    }
+
+    fn cancel(&mut self, mut ticket: u64) {
+        while ticket > self.base {
+            let i = (ticket - self.base - 1) as usize;
+            self.copies[i].len = 0;
+            self.cancelled = true;
+            ticket = self.previous[i];
+        }
+    }
+
+    fn drain(&mut self, reserved: &mut u64) -> (Vec<crate::host::CopyUp<R>>, bool) {
+        self.base += self.copies.len() as u64;
+        self.previous.clear();
+        // Other threads may still be filling upload memory outside STATE.
+        // Only this prefix (including cancelled copies) leaves the budget.
+        *reserved -= std::mem::take(&mut self.queued);
+        (std::mem::take(&mut self.copies), std::mem::take(&mut self.cancelled))
+    }
+}
+
+#[test]
+fn retired_uploads_never_cancel_a_reused_slot_or_erase_other_reservations() {
+    let copy = |n| crate::host::CopyUp {
+        class: crate::host::CopyClass::Pieces, from: n, to: 0, offset: 0, at: 0, len: 32,
+    };
+    let mut q = PendingCopies::default();
+    let (mut old, mut other, mut new) = (0, 0, 0);
+    let mut reserved = 4 * 32 + 77;
+    q.push(&mut old, copy(1));
+    q.push(&mut other, copy(2));
+    q.push(&mut old, copy(3));
+    q.cancel(old);
+    q.push(&mut new, copy(4));
+    let (mut batch, cancelled) = q.drain(&mut reserved);
+    assert!(cancelled);
+    batch.retain(|c| c.len != 0);
+    assert_eq!(batch.iter().map(|c| c.from).collect::<Vec<_>>(), [2, 4]);
+    assert_eq!(reserved, 77);
+    q.push(&mut new, copy(5));
+    q.cancel(old);
+    q.cancel(other);
+    let (batch, cancelled) = q.drain(&mut reserved);
+    assert!(!cancelled);
+    assert_eq!(batch[0].len, 32);
+    assert_eq!(reserved, 45);
+}
+
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -283,9 +357,9 @@ struct State {
     by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: VecDeque<(u64, u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
+    copies: PendingCopies<ID3D12Resource>,
     bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
@@ -338,7 +412,10 @@ impl State {
     fn settle(&mut self) {
         let finished = crate::host::submissions().1;
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+            let Some((_, last_upload, rest)) = self.resting.pop_front() else { break };
+            // All submissions which could still require this generation
+            // are complete. Never cancel writes already taken by the host.
+            self.copies.cancel(last_upload);
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
@@ -512,7 +589,7 @@ impl State {
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        self.resting.push_back((started, p.last_upload, rest));
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -703,6 +780,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                last_upload: 0,
                 slot,
                 offset,
                 len: plen,
@@ -784,18 +862,20 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+    let Some((piece, to)) = s.pieces.get_mut(&address).filter(|p| p.id == id)
+        .and_then(|p| s.buffers.get(&p.slot).map(|b| (p, b.resource.clone())))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g);
+        DRAINED.notify_all();
         return;
     };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    s.copies.push(&mut piece.last_upload, crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,
-        at: offset_in + at,
+        at: piece.offset + at,
         len: len as u64,
     });
 }
@@ -824,6 +904,7 @@ fn release_room(len: u64) {
     if let Some(s) = state().as_mut() {
         s.bytes = s.bytes.saturating_sub(len);
     }
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -832,13 +913,13 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    let (mut copies, cancelled) = s.copies.drain(&mut s.bytes);
     drop(g);
-    if had != 0 {
+    if !copies.is_empty() {
         DRAINED.notify_all();
     }
+    // Drop the COM references outside STATE, keeping the other writes in order.
+    if cancelled { copies.retain(|c| c.len != 0); }
     copies
 }
 

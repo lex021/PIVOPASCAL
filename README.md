@@ -1,8 +1,8 @@
-# PIVOPASCAL v0.6.0 · Corner FPS
+# PIVOPASCAL v0.7.1 · City
 
 **Submit20-23 · Windows x64 · GeForce GTX 10 (Pascal)**
 
-[Скачать ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip) · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip.sha256) · [Исходники](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0)
+[Скачать ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.1/PIVOPASCAL-v0.7.1-Windows-x64.zip) · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.1/PIVOPASCAL-v0.7.1-Windows-x64.zip.sha256) · [Исходники](https://github.com/lex021/PIVOPASCAL/tree/v0.7.1)
 
 Для запуска нужны процессор с поддержкой x86-64-v3 и собственные файлы версии игры для Xbox Series. В архив входят лаунчер, библиотеки и шейдеры. Игру и озвучку нужно установить отдельно.
 
@@ -14,15 +14,15 @@
 
 **F9** переключает компактный счётчик, подробную панель и скрытый режим. **F10** открывает настройки. Язык меню можно поменять в разделе «Управление». Обычный запуск использует сохранённые настройки. При отсутствии `settings.ini` создаётся профиль с FSR Balanced и выключенной генерацией кадров.
 
-## Что изменилось
+## Что изменилось в v0.7.1
 
-- Corner пропускает предварительное заполнение индексного буфера, когда шейдер сам записывает все нужные индексы. В совместимых проходах глубины и теней индексы уплотняются на GPU.
-- Повторное использование временных буферов требует меньше переходов между состояниями. Heap Scatter может обработать два независимых диапазона в одной группе потоков.
-- В сборке Quiet отключены подробное логирование и профилирование. Все каскады теней сохранены по умолчанию. Экспериментальный режим `LARP_SKIP_SHADOW_MESH=far` может сильно ухудшить дальние тени.
+- Вернулись рендер и комплект шейдеров v0.6.0. Включены ScreenProbes TraceRays и оба прохода IrradianceCache. Все каскады теней сохранены по умолчанию. Подробные логи и профилирование отключены.
+- На ПК с 16 ГиБ ОЗУ или меньше верхний предел кэша свободных страниц по умолчанию составляет 128 МиБ. На ПК с 32 ГиБ остаётся обычный предел 512 МиБ. При нехватке памяти возможна дополнительная очистка.
+- На младшем профиле при нехватке ОЗУ игра ограничивает фоновую компиляцию, освобождает редко используемые блоки ZLIB и временно приостанавливает пополнение этого кэша.
+- DirectStorage удерживает участки памяти до завершения всех пересекающихся записей. Защита действует на всех ПК.
+- В обычных условиях Corner использует до 24 окон по 32 МиБ. При нехватке видеопамяти движок сокращает число окон и постепенно возвращает их после восстановления запаса.
 
-**Производительность.** Устойчивый прирост FPS относительно Turbo пока не подтверждён. Для сравнения используйте одну сцену после прогрева кэша, одинаковые настройки и выключенную генерацию кадров. [Подробнее о проверке Corner](https://github.com/lex021/PIVOPASCAL/blob/v0.6.0/docs/corner-pascal.md).
-
-**Известная проблема.** Примерно через два часа игры возможно резкое снижение FPS. Причина пока не подтверждена.
+**Ограничения.** В помещениях возможен пересвет отдельных светлых тканей. Устойчивый прирост FPS и устранение длительных просадок на ПК с 16 ГиБ требуют игровой проверки. [Методика сравнения](https://github.com/lex021/PIVOPASCAL/blob/v0.7.1/docs/city-060.md).
 
 ## Варианты запуска
 
@@ -43,13 +43,15 @@ Ambient Specular основан на работе [cgz12345](https://github.com/
 
 ## Quick start
 
-Extract **PIVOPASCAL-v0.6.0-Windows-x64.zip** to a new writable folder. With the game closed, back up your previous `data` folder. Copy `data/7952987A/saves` and optionally `settings.ini` from the same profile to the new location. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches.
+Extract **PIVOPASCAL-v0.7.1-Windows-x64.zip** to a new writable folder. With the game closed, back up your previous `data` folder. Copy `data/7952987A/saves` and optionally `settings.ini` from the same profile to the new location. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches.
 
-Press **F9** to cycle through compact, detailed and hidden statistics. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG for one session. The first XeSS launch downloads and verifies the Intel SDK. Frame generation can introduce visual artifacts. A sustained FPS improvement over Turbo has yet to be verified. Frame rate may drop after about two hours of play.
+Press **F9** to cycle through compact, detailed and hidden statistics. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG for one session. The first XeSS launch downloads and verifies the Intel SDK. Frame generation can introduce visual artifacts. This version restores the v0.6.0 renderer and shader pack. Systems with up to 16 GiB of installed RAM use a smaller page cache and reduce background work under memory pressure. DirectStorage protects overlapping writes on all systems. Bright patches on indoor fabrics may remain. FPS and long-session stability on 16 GiB machines still need in-game verification.
 
-Built on [vodka-gtx10](https://github.com/CrazzyScorpion/vodka-gtx10/tree/aae0a7d6ac622f2ab58e1dfe39f9834720f67f79), [Vodka](https://github.com/skuza-oss/vodka) and [LARP](https://github.com/larpcity/larp). [Corresponding source](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0). See LICENSE and the bundled third-party notices.
+Shared-page protection draws on [Vodka v0.8.1](https://github.com/skuza-oss/vodka/tree/da4549a).
 
-## Build Corner FPS
+Built on [vodka-gtx10](https://github.com/CrazzyScorpion/vodka-gtx10/tree/aae0a7d6ac622f2ab58e1dfe39f9834720f67f79), [Vodka](https://github.com/skuza-oss/vodka) and [LARP](https://github.com/larpcity/larp). [Corresponding source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.1). See LICENSE and the bundled third-party notices.
+
+## Build City
 
 Install the Windows MSVC toolchain and the dependencies in [the upstream guide](README.upstream.md). Run this command from the repository root in PowerShell.
 

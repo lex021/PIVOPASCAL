@@ -185,11 +185,20 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    speculative: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(allocator.block);
+    // Keep the reservation through the allocation. A declined early
+    // request must never invoke the demand-only fallback in the shim.
+    let permit = crate::cardmem::reserve_texture_growth(allocator.block, speculative);
+    let policy = match (permit.is_some(), speculative) {
+        (true, false) => 1,
+        (true, true) => 2,
+        (false, true) => -1,
+        (false, false) => 0,
+    };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -198,7 +207,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            policy,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -206,6 +215,9 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        // Early::make leaves the cell open. The actual request retries
+        // through the normal, required path even on a recording thread.
+        if speculative { return None; }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -497,6 +509,23 @@ mod tests {
                 larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
                 taken
             };
+
+            // An empty pool cannot satisfy optional work under pressure.
+            // The identical required allocation may grow it, after which
+            // speculative work can use its spare space without growing.
+            let try_place = |mode, texture: &mut *mut c_void| {
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0,
+                    mode, texture, &mut bytes, &mut how, &mut saved)
+            };
+            let mut first = std::ptr::null_mut();
+            assert!(try_place(-1, &mut first).is_err() && first.is_null());
+            assert_eq!(taken(), 0);
+            assert!(try_place(0, &mut first).is_ok());
+            let mut next = std::ptr::null_mut();
+            assert!(try_place(-1, &mut next).is_ok());
+            drop((ID3D12Resource::from_raw(first), ID3D12Resource::from_raw(next)));
+            assert_eq!(taken(), 0);
 
             // Both tries (on 4 KiB, then at the default alignment) fail to count their piece.
             larp_d3d12ma_fail_growths(2);

@@ -823,6 +823,7 @@ fn sweep() {
     {
         return;
     }
+    crate::mesh_fallback::rebalance_windows(now);
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     static DETILE_WARM: std::sync::Once = std::sync::Once::new();
@@ -3926,6 +3927,8 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    // Shares the sparse spans used by all indirect batches on this list.
+    mesh_windows: Option<crate::mesh_fallback::WindowLease>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -4048,6 +4051,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held,
+            mesh_windows,
             refreshed,
             textures,
             writes,
@@ -4075,6 +4079,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
+        *mesh_windows = None;
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -12342,6 +12347,7 @@ impl HostList {
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
+                && deferred.mesh_windows.is_none()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -13169,6 +13175,10 @@ impl HostList {
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred().held.push(thing);
+    }
+
+    pub(crate) fn mesh_window_limit(&self, w: &crate::mesh_fallback::Windows) -> u32 {
+        self.deferred().mesh_windows.get_or_insert_with(|| w.lease()).len() as u32
     }
 
     /// The title's occlusion queries on the list (`crate::query`).

@@ -245,13 +245,52 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+// A reservation lasts through the driver call. The same headroom cannot
+// be granted to two workers before the allocator reports its new block.
+static PENDING_GROWTH: AtomicU64 = AtomicU64::new(0);
+pub(crate) struct GrowthPermit(u64);
+
+impl Drop for GrowthPermit {
+    fn drop(&mut self) { PENDING_GROWTH.fetch_sub(self.0, Relaxed); }
+}
+
+fn growth_fits(f: Figures, placed: u64, grown: u64, reserved: u64, block: u64) -> bool {
+    f.budget == 0 || f.target().saturating_sub(f.used)
+        .saturating_sub(placed).saturating_sub(grown).saturating_sub(reserved) >= block
+}
+
+fn fits_look(l: &Look, block: u64) -> bool {
+    let Some(f) = l.figures else { return true };
+    let pending = PENDING_GROWTH.load(Relaxed);
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(l.heaps));
+    growth_fits(f, l.placed, grown, pending, block)
+}
+
+// Slabs manage their own reservations and need just an admission check.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    fits_look(&l, bytes)
+}
+
+pub(crate) fn reserve_texture_growth(block: u64, early: bool) -> Option<GrowthPermit> {
+    if early && pressure_level() >= 3 { return None; }
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    if !fits_look(&l, block) { return None; }
+    PENDING_GROWTH.fetch_add(block, Relaxed);
+    Some(GrowthPermit(block))
+}
+
+#[test]
+fn growth_accounts_for_placements_and_simultaneous_texture_blocks() {
+    let block = 32 << 20;
+    let mut f = Figures { budget: 7056 << 20, system: 7056 << 20, used: 0 };
+    f.used = f.target() - 3 * block;
+    assert!(growth_fits(f, block, block, 0, block));
+    assert!(!growth_fits(f, block, block, block, block));
+    assert!(growth_fits(Figures { budget: 0, ..f }, 0, 0, 0, block));
+    assert!(!growth_fits(Figures { used: 7593 << 20, ..f }, 0, 0, 0, block));
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

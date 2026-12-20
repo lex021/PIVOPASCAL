@@ -1460,7 +1460,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        // In the world, some sleepers can only serve REQUESTED jobs, others
+        // cannot claim anything until bulk loading resumes. Waking just one
+        // arbitrary sleeper can strand the only queued job indefinitely.
+        let bulk = bulk_building();
+        drop(queue);
+        if bulk {
+            AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -1496,6 +1505,18 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+fn gameplay_limits(background: usize, urgent: usize, pressure: bool) -> (usize, usize) {
+    if pressure { (1, urgent.min(2).max(1)) } else { (background, urgent) }
+}
+
+#[test]
+fn compact_pressure_reserves_an_urgent_worker_only_during_pressure() {
+    assert_eq!(gameplay_limits(2, 3, false), (2, 3));
+    assert_eq!(gameplay_limits(2, 3, true), (1, 2));
+    assert_eq!(gameplay_limits(1, 1, true), (1, 1));
+    assert_eq!(gameplay_limits(3, 4, false), (3, 4));
+}
+
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
@@ -1508,7 +1529,9 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let bulk = bulk_building();
+        let (cap, req_cap) = gameplay_limits(cap, req_cap, !bulk && crate::pager::compact_stream_pressure());
+        let popped = if bulk || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -1554,7 +1577,36 @@ fn memory_status() -> Option<MemoryStatusEx> {
     (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem)
 }
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+// Select once by installed RAM. Available RAM only drives temporary
+// pressure relief, never the machine profile. Unknown => normal limits.
+fn compact_for_kib(installed: Option<u64>) -> bool {
+    installed.is_some_and(|kib| kib != 0 && kib <= (16 << 20))
+}
+
+pub(crate) fn compact_memory() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetPhysicallyInstalledSystemMemory(kib: *mut u64) -> i32;
+        }
+        let mut kib = 0;
+        // SAFETY: valid writable ULONGLONG, read only on success.
+        let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) };
+        compact_for_kib((ok != 0).then_some(kib))
+    })
+}
+
+#[test]
+fn compact_reserve_machine_size() {
+    assert!(compact_for_kib(Some(16 << 20)));
+    assert!(compact_for_kib(Some(12 << 20)));
+    for kib in [None, Some(0), Some((16 << 20) + 1), Some(24 << 20), Some(32 << 20), Some(64 << 20)] {
+        assert!(!compact_for_kib(kib));
+    }
+}
+
+/// Physical memory visible to Windows, rounded down to GiB.
 fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }

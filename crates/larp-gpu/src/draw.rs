@@ -478,6 +478,7 @@ pub(crate) struct State {
     mesh_batch_open: bool,
     mesh_batch_used: u64,
     mesh_batch_windows: u32,
+    mesh_window_limit: u32,
     /// Window states inherited by the next batch after a capacity flush.
     /// No state is ever carried across a command-list boundary.
     mesh_windows_before: Option<D3D12_RESOURCE_STATES>,
@@ -3044,6 +3045,7 @@ impl State {
             mesh_batch_open,
             mesh_batch_used,
             mesh_batch_windows,
+            mesh_window_limit,
             mesh_windows_before,
             set_agains: _,
             mesh_pool,
@@ -3140,6 +3142,7 @@ impl State {
         *mesh_batch_open = false;
         *mesh_batch_used = 0;
         *mesh_batch_windows = 0;
+        *mesh_window_limit = 0;
         *mesh_windows_before = None;
         *mesh_slot_va = 0;
         #[cfg(feature = "diagnostics")]
@@ -6538,12 +6541,13 @@ impl State {
             }
             return None;
         }
-        let windows = mf::windows().filter(|_| indirect);
+        let windows = if indirect { mf::windows() } else { None };
         let footprint = if windows.is_some() { 0 } else { footprint.min(b.bytes) };
         let flush_why = if self.mesh_batch.len() >= MESH_BATCH_MOST {
             Some(mf::FULL)
-        } else if let Some(w) = windows {
-            (self.mesh_batch_windows >= w.count).then_some(mf::FULL_WINDOWS)
+        } else if windows.is_some() {
+            (self.mesh_batch_windows != 0 && self.mesh_batch_windows >= self.mesh_window_limit)
+                .then_some(mf::FULL_WINDOWS)
         } else if self.mesh_batch_used + footprint > b.bytes {
             Some(mf::FULL_DIRECT)
         } else {
@@ -6558,7 +6562,11 @@ impl State {
             self.mesh_batch_used = 0;
             self.mesh_batch_windows = 0;
         }
-        if windows.is_some() {
+        if let Some(w) = windows {
+            if self.mesh_batch_windows == 0 {
+                self.mesh_window_limit = list.mesh_window_limit(w);
+            }
+            debug_assert!(self.mesh_batch_windows < self.mesh_window_limit);
             self.mesh_batch_windows += 1;
             return Some(mf::Windows::offset(self.mesh_batch_windows - 1));
         }
@@ -6679,7 +6687,7 @@ impl State {
         let mut runs = std::mem::take(&mut self.mesh_batch);
         let l = &list.list;
         // The batch's indirect runs are in windows with them (`mesh_batch_slot`).
-        let w = mf::windows().filter(|_| windowed > 0);
+        let w = if windowed > 0 { mf::windows() } else { None };
         // Pure window batches never touch the committed buffer. Keep it in COMMON.
         let committed = (used != 0 || w.is_none()).then_some(b);
         debug_assert!(

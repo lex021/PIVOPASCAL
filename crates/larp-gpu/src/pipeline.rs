@@ -1246,7 +1246,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
-pub(crate) use make::avail_memory_headroom;
+pub(crate) use make::{avail_memory_headroom, compact_memory};
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations

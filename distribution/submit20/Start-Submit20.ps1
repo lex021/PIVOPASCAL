@@ -14,10 +14,10 @@ function Resolve-GameFile([string]$InputPath) {
         return (Get-Item -LiteralPath $path).FullName
     }
 }
-foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','bindings.ini','shader-replace\no-rt') {
+foreach ($name in 'vodka.exe','SDL3.dll','D3D12\D3D12Core.dll','fsr\amd_fidelityfx_loader_dx12.dll','profile.ini','bindings.ini','shader-replace\no-rt','shader-replace\f22a76fcb967ee59.compute.dxil','shader-replace\b58eb3ca6ee46427.compute.dxil','shader-replace\f607780aa8e502d0.compute.dxil') {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) { throw "Missing $name. Extract the complete ZIP." }
 }
-Write-Host 'PIVOPASCAL  v0.6.0  |  Submit20-23  |  Corner FPS  |  GTX 10' -ForegroundColor Magenta
+Write-Host 'PIVOPASCAL  v0.7.1  |  Submit20-23  |  City  |  GTX 10' -ForegroundColor Magenta
 if (!$GamePath -and (Test-Path -LiteralPath "$PSScriptRoot\game.txt" -PathType Leaf)) {
     $GamePath = Get-Content -LiteralPath "$PSScriptRoot\game.txt" -Raw -Encoding UTF8
 }
@@ -96,7 +96,7 @@ $env:LARP_UNIFORM_FIRST_LANE = '0'
 $env:LARP_LOOP_EXIT = '0'
 $env:LARP_WARM_MANIFEST = '1'
 if ($CheckOnly) { Write-Host "OK | Skip shadow mesh $shadowSkip | Upscaler $Upscaler | MVFG $MVFG"; exit 0 }
-if (Get-Process -Name vodka,larp,vodka-quiet,vodka-turbo -ErrorAction SilentlyContinue) { throw 'Close the running game first.' }
+if (Get-Process -Name vodka*,larp -ErrorAction SilentlyContinue) { throw 'Close the running game first.' }
 $profile = Join-Path $PSScriptRoot 'data\7952987A'
 [void][IO.Directory]::CreateDirectory($profile)
 [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'cache'))

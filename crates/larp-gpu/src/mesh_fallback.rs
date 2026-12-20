@@ -33,6 +33,7 @@
 //! on one list may transition the windows directly from read to write.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::{
@@ -229,7 +230,7 @@ pub(crate) fn buffer() -> Option<&'static MeshBuffer> {
 /// Room for batched indirect runs ([`windows`]): a reserved buffer of
 /// [`Windows::count`] windows of [`SLOT_BYTES`] of address each (what the
 /// shaders may address from where their views are bound), the first
-/// [`Windows::backed`] bytes of each with card memory behind them and the
+/// [`Windows::backed`] bytes of each leased window backed by card memory and the
 /// rest unmapped. An indirect run's group count is on the card only; in a
 /// window its groups write where they would in a slot of the buffer, and
 /// those past the memory ([`window_mib_asked`]) are
@@ -249,12 +250,148 @@ pub(crate) struct Windows {
     parts: Vec<std::sync::Arc<crate::sparse::Sparse>>,
     /// Each part's first byte's host address.
     vas: Vec<u64>,
-    /// The windows' memory, held for the process.
-    _spans: Vec<crate::sparse::Span>,
-    /// The windows.
+    /// Only the virtual addresses live forever. Command lists retain their
+    /// own generation until reset, including lists recorded but not yet sent.
+    backing: RwLock<WindowBacking>,
+    /// Maximum number of windows in the virtual address range.
     pub(crate) count: u32,
     /// The bytes with memory at the start of each window.
     pub(crate) backed: u64,
+}
+
+pub(crate) type WindowLease = Arc<[Arc<crate::sparse::Span>]>;
+struct WindowBacking {
+    spans: WindowLease,
+    calm_since: Option<u64>,
+}
+
+static WINDOWS: std::sync::OnceLock<Option<Windows>> = std::sync::OnceLock::new();
+
+impl Windows {
+    pub(crate) fn lease(&self) -> WindowLease {
+        self.backing.read().unwrap_or_else(|e| e.into_inner()).spans.clone()
+    }
+
+    fn map_window(&self, k: u32) -> Option<Arc<crate::sparse::Span>> {
+        let (part, at) = Self::part(Self::offset(k));
+        let span = self.parts[part].span(at, self.backed)?;
+        if prefer_mesh_memory() && let Some(heap) = span.dedicated_heap() {
+            prefer_local(&heap);
+        }
+        Some(Arc::new(span))
+    }
+}
+
+// Keep the full per-dispatch footprint. With fewer slots a capacity flush
+// starts the next batch sooner, without dropping any group's output.
+fn window_limit(f: crate::cardmem::Figures, current: u32, ceiling: u32, bytes: u64) -> u32 {
+    // Keep the 0.6 width through normal city workloads. Limit only the
+    // physical tail under pressure. Account for the initial mapping too.
+    if f.budget == 0 || bytes == 0 { return ceiling; }
+    let active = if current == 0 { ceiling } else { current };
+    let new_bytes = if current == 0 { u64::from(active) * bytes } else { 0 };
+    let projected = f.used.saturating_add(new_bytes);
+    if projected.saturating_add(192 << 20) <= f.budget { return ceiling; }
+    let excess = projected.saturating_add(320 << 20).saturating_sub(f.budget);
+    let remove = excess.div_ceil(bytes).min(u64::from(active)) as u32;
+    (active - remove).max(8).min(ceiling)
+}
+
+fn next_windows(f: crate::cardmem::Figures, current: u32, ceiling: u32, bytes: u64,
+                now: u64, calm: &mut Option<u64>) -> u32 {
+    let limit = window_limit(f, current, ceiling, bytes);
+    // Pressure can remove a whole suffix at once. Restore only one mapping
+    // per sweep after sustained headroom, including the cost of the new slot.
+    if limit <= current || f.used.saturating_add(bytes) > f.target() {
+        *calm = None;
+        return current.min(limit);
+    }
+    if now.saturating_sub(*calm.get_or_insert(now)) < 3_000 { return current; }
+    current + 1
+}
+
+pub(crate) fn rebalance_windows(now: u64) {
+    let Some(Some(w)) = WINDOWS.get() else { return };
+    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
+    resize_windows(w, f, now);
+}
+
+fn resize_windows(w: &Windows, f: crate::cardmem::Figures, now: u64) {
+    let (old, next) = {
+        let Ok(mut pool) = w.backing.try_write() else { return };
+        let current = pool.spans.len() as u32;
+        let next = next_windows(f, current, w.count, w.backed, now, &mut pool.calm_since);
+        if next == current { return; }
+        (pool.spans.clone(), next)
+    };
+    // No pool lock around D3D calls or sparse registry operations.
+    let mut spans = old[..old.len().min(next as usize)].to_vec();
+    if next as usize > old.len() {
+        let Some(span) = w.map_window(next - 1) else { return };
+        spans.push(span);
+    }
+    let mut pool = w.backing.write().unwrap_or_else(|e| e.into_inner());
+    if Arc::ptr_eq(&pool.spans, &old) { pool.spans = spans.into(); }
+}
+
+#[test]
+fn pressure_shrinks_windows_and_requires_sustained_room_to_grow() {
+    use crate::cardmem::Figures;
+    let sample = |used| Figures { used: used << 20, budget: 7056 << 20, system: 7056 << 20 };
+    let mut calm = None;
+    let mut step = |at, count, used| next_windows(sample(used), count, 24, 32 << 20, at, &mut calm);
+    assert_eq!(step(0, 24, 6800u64), 24);
+    assert_eq!(step(0, 24, 6950), 17);
+    assert_eq!(step(0, 24, 7593), 8);
+    assert_eq!(step(500, 8, 5200), 8);
+    assert_eq!(step(3000, 8, 6950), 8);
+    assert_eq!(step(4000, 8, 5200), 8);
+    assert_eq!(step(7000, 8, 5200), 9);
+    assert_eq!(step(8000, 24, 5200), 24);
+    assert_eq!(window_limit(sample(7600), 0, 1, 32 << 20), 1);
+    assert_eq!(window_limit(sample(5120), 0, 24, 32 << 20), 24);
+    assert_eq!(window_limit(sample(6500), 0, 24, 32 << 20), 8);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a hardware D3D12 adapter and a fresh process"]
+fn window_lease_retains_mappings_until_retirement_then_reclaims_the_tail() {
+    use crate::sparse::{self, Class, Sparse};
+    let host = crate::host::host().expect("a D3D12 device");
+    let class = Class::Geometry;
+    let held = || sparse::held(class) >> 20;
+    let before = held();
+    let backed = 32 << 20;
+    let part = Sparse::new(12 * SLOT_BYTES, backed, D3D12_RESOURCE_STATE_COMMON, class).unwrap();
+    let spans = (0..12).map(|k| Arc::new(part.span(Windows::offset(k), backed).unwrap())).collect();
+    let w = Windows {
+        parts: vec![part], vas: vec![], count: 12, backed,
+        backing: RwLock::new(WindowBacking { spans, calm_since: None }),
+    };
+    let sample = |used: u64| crate::cardmem::Figures { used: used << 20, budget: 7056 << 20, system: 7056 << 20 };
+    let old = host.new_list().unwrap();
+    assert_eq!(old.mesh_window_limit(&w), 12);
+    resize_windows(&w, sample(7593), 0);
+    assert_eq!(old.mesh_window_limit(&w), 12);
+    let fresh = host.new_list().unwrap();
+    assert_eq!(fresh.mesh_window_limit(&w), 8);
+    old.note_gpu_work();
+    old.close();
+    host.execute(&[&old]);
+    assert_eq!(held() - before, 384);
+    drop(old);
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    fresh.note_gpu_work();
+    fresh.close();
+    host.execute(&[&fresh]);
+    assert_eq!(held() - before, 256);
+    resize_windows(&w, sample(5200), 3000);
+    assert_eq!(w.lease().len(), 8);
+    resize_windows(&w, sample(5200), 6000);
+    assert_eq!(held() - before, 288);
+    assert_eq!(w.lease().len(), 9);
+    eprintln!("geometry backing in MiB: 384 -> 256 -> 288");
 }
 
 /// The most windows one reserved buffer holds ([`Windows`]): 4 GiB of address.
@@ -342,7 +479,6 @@ fn a_window_holds_the_largest_sampled_run() {
 /// batches off, `LARP_MESH_WINDOWS` 0, below tiled resources tier 2, or where the reserved
 /// buffer or its memory cannot be had (said): indirect runs then take a slot of the buffer.
 pub(crate) fn windows() -> Option<&'static Windows> {
-    static WINDOWS: std::sync::OnceLock<Option<Windows>> = std::sync::OnceLock::new();
     WINDOWS
         .get_or_init(|| {
             let count = windows_asked();
@@ -365,7 +501,8 @@ pub(crate) fn windows() -> Option<&'static Windows> {
                 tracing::warn!(count, "mesh fallback: no reserved buffer for indirect runs' windows; each takes a slot of the mesh buffer");
                 return None;
             };
-            let spans: Option<Vec<_>> = (0..count)
+            let initial = crate::cardmem::figures().map_or(count, |f| window_limit(f, 0, count, backed));
+            let spans: Option<Vec<_>> = (0..initial)
                 .map(|k| {
                     let (part, at) = Windows::part(Windows::offset(k));
                     parts[part].span(at, backed)
@@ -376,7 +513,6 @@ pub(crate) fn windows() -> Option<&'static Windows> {
                 return None;
             };
             if prefer_mesh_memory() {
-                // All spans succeeded and are held for the life of Windows.
                 // Never promote the virtual resource or a shared heap.
                 for heap in spans.iter().filter_map(crate::sparse::Span::dedicated_heap) {
                     prefer_local(&heap);
@@ -388,10 +524,13 @@ pub(crate) fn windows() -> Option<&'static Windows> {
                 count,
                 mib_each = backed >> 20,
                 buffers = parts.len(),
-                mib = (u64::from(count) * backed) >> 20,
+                initial,
+                mib = (u64::from(initial) * backed) >> 20,
                 "mesh fallback: windows for batched indirect runs (a reserved buffer, the start of each window mapped)"
             );
-            Some(Windows { parts, vas, _spans: spans, count, backed })
+            let spans = spans.into_iter().map(Arc::new).collect();
+            let backing = RwLock::new(WindowBacking { spans, calm_since: None });
+            Some(Windows { parts, vas, backing, count, backed })
         })
         .as_ref()
 }
