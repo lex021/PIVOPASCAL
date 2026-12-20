@@ -53,6 +53,21 @@ pub fn prepare_host_for_cache() {
 /// Translates `container` through the disk shader cache using the exact same
 /// cache key as `larp run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
+    if crate::pipeline::table_promotion_enabled()
+        && let Ok(c) = larp_shader::Container::parse(container)
+        && let Some(part) = c.part(larp_shader::FourCC::DXIL)
+        && let Ok(programs) = larp_shader::native_programs(part.data)
+        && let Some(stage @ ("compute" | "pixel")) = programs.iter()
+            .find_map(|p| crate::shader_replace::stage_name(p.stage))
+    {
+        let hash = blake3::hash(container).to_hex();
+        let short = &hash[..16];
+        if !crate::shader_replace::has(short, stage)
+            && (stage != "compute" || crate::ambient::role(container, short).is_none())
+        {
+            return promoted_shader(container);
+        }
+    }
     host_shader(container)
 }
 
@@ -238,6 +253,15 @@ fn build() -> &'static [u8; 32] {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
+}
+
+/// Cache the extended root-constant ABI separately from replacements, which
+/// were compiled against the original table offsets.
+pub(crate) fn promoted_shader(container: &[u8]) -> Result<HostShader, String> {
+    translation(container, "shader-table-root-v1.dxil", |c| {
+        larp_shader::emit::with_promoted_tables(|| larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Give only the full compute producer a distinct entry. Switching back

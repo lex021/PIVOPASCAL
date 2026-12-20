@@ -360,7 +360,7 @@ struct Change {
     open: u32,
     issued: bool,
     /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -643,7 +643,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -1171,7 +1171,8 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let slices = shape.layout().slices;
+        mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1514,28 +1515,40 @@ fn detile(
         p.3.Offset = total;
         total += p.6;
     }
-    let parts:Vec<_>=cpu_parts.into_iter().map(|(a,b,c,d,e,f,_)|(a,b,c,d,e,f)).collect();
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
-    let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+    let mut copies = Vec::with_capacity(cpu_parts.len());
+    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
+            cpu_parts.iter().filter(|p| p.1 == slice).collect();
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: the allocation above reserves n bytes at this
+                // part's offset. No other part overlaps this footprint.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(&r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes) in &these {
+        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -1547,8 +1560,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish only after all the other levels in this slice succeeded.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -1620,10 +1635,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -1874,7 +1886,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = pressure_limit(kept_limit(f.target(), kept_cap()), crate::cardmem::pressure_level(), f.over_budget());
+        self.limit = pressure_limit(kept_limit(f.target(), kept_cap()), crate::cardmem::pressure_level(), f.over_budget() || crate::cardmem::early_reclaim());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -3208,7 +3220,7 @@ fn movable_copy(r: &Record, store: &Store, old: &Arc<Hosted>) -> bool {
 // Only evict cached, unused mips. In-flight references stay with their owning lists.
 fn pressure_limit(cap: u64, level: u32, over: bool) -> u64 {
     if over || level >= 4 { 0 } else if level >= 3 { cap.min(32 << 20) }
-    else if level >= 2 { cap.min(96 << 20) } else { cap }
+    else if level >= 2 { cap.min(64 << 20) } else { cap }
 }
 
 #[test]
@@ -3224,48 +3236,70 @@ fn pressure_releases_cold_mips_without_raising_a_user_limit() {
 fn compact_sparse(frame: u64) {
     static CURSOR: AtomicU64 = AtomicU64::new(0);
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if frame%4 != 0 || !*ENABLE.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref()!=Ok("0")) {return}
+    if !*ENABLE.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref()!=Ok("0")) {return}
+    // Sample the cached budget every other frame. Keep the normal cadence
+    // outside the headroom needed for a sudden Windows budget reduction.
+    if frame % 2 != 0 {return}
     let Some(f)=crate::cardmem::figures().filter(|f| f.budget!=0 && f.used>crate::cardmem::compaction_threshold(*f)) else {return};
-    let Some([_,pooled,_,used])=crate::texheap::block_usage() else {return};
-    if !crate::texheap::compaction_wanted(pooled,used,crate::texheap::block(),f.used>crate::cardmem::compaction_threshold(f)){return}
-    let Some((ids,free))=crate::texheap::sparse(500,64) else {return};
-    if free==0 || ids.is_empty(){return}
-    // Bound the scan and copy volume. Never invalidate a loaded/readback
-    // texture or publish only one member of a shared group.
-    let candidate=with_mips(|m| {
-        let n=m.slots.len();
-        if n==0 {return None}
-        let start=CURSOR.load(Relaxed) as usize % n;
-        for i in 0..n.min(256) {
-            let at=(start+i)%n;
-            let slot=&m.slots[at];
-            let Some(r)=&slot.record else {continue};
-            let Some((_,shape,h))=&r.shown else {continue};
-            if !movable_copy(r,&m.store,h) || h.bytes().unwrap_or(u64::MAX)>4<<20 {continue}
-            let Some(count)=memory20_compact::single_plane_subresources(h.desc()) else {continue};
-            if count==0 || !h.made().and_then(crate::texheap::heap_of).is_some_and(|id| ids.contains(&id)){continue}
-            CURSOR.store((at+1) as u64,Relaxed);
-            return Some((handle_of(at as u32,slot.generation),shape.clone(),h.clone(),count))
+    let urgent = f.budget.saturating_sub(f.used) < (192 << 20);
+    if !urgent && frame % 4 != 0 {return}
+    let block = crate::texheap::block();
+    // Cheap reject before walking the allocator. Compare totals to totals.
+    let Some([all, taken]) = crate::texheap::bytes() else { return };
+    if all.saturating_sub(taken) < 2 * block { return; }
+    let Some((ids, free, pooled, used)) = crate::texheap::sparse(if urgent { 625 } else { 500 }, 64) else { return };
+    if !crate::texheap::compaction_wanted(pooled, used, block, true) { return; }
+
+    // Move several small pieces out of the emptiest heaps in a single
+    // pressured pass. Bound both the work and total copied bytes, even
+    // when the first move is repeatedly refused by the allocator.
+    let mut candidates = with_mips(|m| {
+        let n = m.slots.len();
+        let mut found = Vec::new();
+        if n == 0 { return found; }
+        let start = CURSOR.load(Relaxed) as usize % n;
+        let mut scanned = 0;
+        for i in 0..n.min(if urgent { 512 } else { 256 }) {
+            let at = (start + i) % n;
+            scanned += 1;
+            let slot = &m.slots[at];
+            let Some(r) = &slot.record else { continue };
+            let Some((_, shape, h)) = &r.shown else { continue };
+            let Some(size) = h.bytes().filter(|&b| b > 0 && b <= 4 << 20) else { continue };
+            if !movable_copy(r, &m.store, h) { continue; }
+            let Some(count) = memory20_compact::single_plane_subresources(h.desc()).filter(|&n| n > 0) else { continue };
+            let Some(id) = h.made().and_then(crate::texheap::heap_of) else { continue };
+            let Some(rank) = ids.iter().position(|&heap| heap == id) else { continue };
+            found.push((rank, handle_of(at as u32, slot.generation), shape.clone(), h.clone(), count, size));
+            if found.len() == (if urgent { 8 } else { 1 }) { break; }
         }
-        CURSOR.store((start+256) as u64,Relaxed);
-        None
+        CURSOR.store(((start + scanned) % n) as u64, Relaxed);
+        found
     });
-    let Some((handle,shape,old,count))=candidate else {return};
-    let (Some(host),Some(src))=(crate::host::host(),old.made()) else {return};
-    let Some((texture,bytes))=crate::texheap::relocate(host,src) else {return};
-    let Some(new)=Hosted::moved_copy(&shape,texture,bytes) else {return};
-    with_mips(|m| {
-        let Ok(r)=record_in(&mut m.slots,handle) else {return};
-        if !movable_copy(r,&m.store,&old) {return}
-        let Some((first,current,_))=&r.shown else {return};
-        if !Arc::ptr_eq(current,&shape) {return}
-        let first=*first;
-        let ops=vec![Op::Copy{from:old,into:new.clone(),subresources:(0..count).map(|i|(i,i)).collect()}];
-        exchange(handle,r,first,shape.clone(),new.clone(),ops);
-        r.shown=Some((first,shape,new.clone()));
-        if let Some(name)=r.shown_name {m.store.by_name.get_mut(&name).unwrap().hosted=new;}
-        MOVED_BYTES.fetch_add(bytes,Relaxed);
-    });
+    if candidates.is_empty() { return; }
+    candidates.sort_unstable_by_key(|item| item.0);
+    let Some(host) = crate::host::host() else { return };
+    let mut room = free.min(4 << 20);
+    for (_, handle, shape, old, count, size) in candidates {
+        if size > room { continue; }
+        let Some(src) = old.made() else { continue };
+        let Some((texture, bytes)) = crate::texheap::relocate(host, src) else { continue };
+        if bytes > room { continue; }
+        let Some(new) = Hosted::moved_copy(&shape, texture, bytes) else { continue };
+        with_mips(|m| {
+            let Ok(r) = record_in(&mut m.slots, handle) else { return };
+            if !movable_copy(r, &m.store, &old) { return; }
+            let Some((first, current, _)) = &r.shown else { return };
+            if !Arc::ptr_eq(current, &shape) { return; }
+            let first = *first;
+            let ops = vec![Op::Copy { from: old, into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
+            exchange(handle, r, first, shape.clone(), new.clone(), ops);
+            r.shown = Some((first, shape, new.clone()));
+            if let Some(name) = r.shown_name { m.store.by_name.get_mut(&name).unwrap().hosted = new; }
+            room -= bytes;
+            MOVED_BYTES.fetch_add(bytes, Relaxed);
+        });
+    }
 }
 
 #[test]
@@ -3273,3 +3307,104 @@ fn mip_try_drain_never_waits_for_writer() {
     let _lock = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!try_drain_sent());
 }
+
+// Per-slice completion masks from skuza-oss/vodka v0.8.1.
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline. A volume uses slice 0.
+type PieceMasks = smallvec::SmallVec<[u16; 4]>;
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        let slice = slice as usize;
+        if slice >= done.len() {
+            done.resize(slice + 1, 0);
+        }
+        done[slice] |= bit;
+    }
+}
+
+// The title can request a range extending past the layout. In particular,
+// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
+
+#[test]
+fn slice_completion_matches_set() {
+    let mut bits = PieceMasks::new();
+    let mut reference = BTreeSet::new();
+    for slice in 0..8 {
+        for level in 0..16 {
+            if (level + slice) % 3 == 0 { continue; }
+            mark_pieces(&mut bits, [(level, slice); 2]);
+            reference.insert((level, slice));
+        }
+    }
+    for slices in [0, 1, 4, 6, 9] {
+        for from in 0..=16 {
+            for end in 0..=16 {
+                let expected = (from..end).flat_map(|m| (0..slices).map(move |s| (m,s)))
+                    .filter(|pair| !reference.contains(pair)).count();
+                assert_eq!(missing_in_range(&bits, (from, end), slices), expected);
+            }
+        }
+    }
+}
+
+// Single-pass CPU readback from skuza-oss/vodka da4549a.
+// A CPU reader needs tight element rows (block rows for BC). Detile once
+// into cached memory, then stream the same rows to the upload footprint.
+// The existing CPU image represents one plane only. Leave volumes and
+// incompatible footprints to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1 || f.Depth != 1 || part.rows != m.height
+        || row_bytes != row as u64 || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let rows = m.height as usize;
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.write_copy_of_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].write_copy_of_slice(src);
+        }
+    }
+    Some(image)
+}
+
+#[cfg(test)]
+mod cpu_mip_tests;

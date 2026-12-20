@@ -30,7 +30,7 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT: Mutex<Option<(usize, u64, Option<crate::resource::PlacedPin>)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -337,8 +337,8 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+pub(crate) fn note_hit_distance((resource, pin): (usize, Option<crate::resource::PlacedPin>)) {
+    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1, pin));
 }
 
 /// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the
@@ -497,8 +497,8 @@ pub(crate) fn gather(
     let mut held = Vec::new();
     let mut hit_tex = None;
     if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
+        let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((res, frame, _pin)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)

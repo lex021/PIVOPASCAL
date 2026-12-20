@@ -613,6 +613,9 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// (source table, entry, root dword). Resolved after per-stage overrides.
+    pub(crate) promoted: Vec<(u8, u32, usize)>,
+    pub(crate) list_buffer: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -763,8 +766,14 @@ impl Plan {
                 }
             })
             .collect();
+        let promoted: Vec<_> = host.user_data.iter().filter(|u| matches!(u.root,
+            RootType::Other(larp_shader::emit::USER_TABLE_SRV | larp_shader::emit::USER_TABLE_UAV)))
+            .map(|u| (u.slot, u.dword, u.index as usize)).collect();
+        let list_buffer = host.root_srvs.contains(&SLOT_TABLES);
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            lists: list_buffer || !promoted.is_empty(),
+            promoted,
+            list_buffer,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -798,7 +807,14 @@ impl Stage {
 /// buffer bound as its root UAV `t<SLOT_MESH_OUT>`; the pipeline it belongs to then draws them as
 /// a triangle list with the pass-through vertex shader, which reads the buffer as its root SRV
 /// `t<SLOT_MESH_IN>`. `layout` is where each group's outputs lie.
+pub(crate) struct Corner {
+    pub(crate) pipeline: HostPipeline,
+    pub(crate) vertices: u32,
+    pub(crate) direct_limit: u32,
+}
+
 pub(crate) struct MeshCompute {
+    pub(crate) corner: Option<Box<Corner>>,
     /// The CS emits a dense index list and the VS evaluates vertex attributes.
     pub(crate) indexed: bool,
     pub(crate) cs: HostPipeline,
@@ -933,17 +949,21 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
+        fn retry_plain(t: &Translated) -> bool {
+            t.replaced || t.host.user_data.iter().any(|u| matches!(u.root,
+                larp_shader::RootType::Other(larp_shader::emit::USER_TABLE_SRV | larp_shader::emit::USER_TABLE_UAV)))
+        }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
+            } else if fallback && s.translated().is_some_and(retry_plain) {
                 s.unreplaced_translated()
             } else {
                 s.translated()
             }
         }
         let can_fallback =
-            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
+            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(retry_plain));
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
@@ -984,7 +1004,7 @@ impl HostPipeline {
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
-            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+            let stage_fallback = fallback && !quad && shader.translated().is_some_and(retry_plain);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -1165,7 +1185,7 @@ impl HostPipeline {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
-                    "host root signature: refused with a shader replacement, retrying with the translation"
+                    "host root signature: refused with custom bindings or replacement, retrying the original translation"
                 );
                 return Self::build(shaders, g, quad, true);
             }
@@ -1220,7 +1240,7 @@ impl HostPipeline {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
-                        "host pipeline: refused with a shader replacement, retrying with the translation"
+                        "host pipeline: refused with custom bindings or replacement, retrying the original translation"
                     );
                     host.log_messages();
                     return Self::build(shaders, g, quad, true);
@@ -1309,7 +1329,7 @@ impl HostPipeline {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
-                        "host mesh pipeline: refused with a shader replacement, retrying with the translation"
+                        "host mesh pipeline: refused with custom bindings or replacement, retrying the original translation"
                     );
                     host.log_messages();
                     return Self::build(shaders, Some(g), quad, true);
@@ -1515,7 +1535,7 @@ impl HostPipeline {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
-                    "host pipeline: refused with a shader replacement, retrying with the translation"
+                    "host pipeline: refused with custom bindings or replacement, retrying the original translation"
                 );
                 host.log_messages();
                 return Self::build(shaders, Some(g), quad, true);
@@ -1653,13 +1673,32 @@ impl HostPipeline {
             } else {
                 None
             };
+            // Only independent, opaque colour passes. Keep depth, shadow,
+            // alpha blend, coverage variants and all external stores intact.
+            let corner = (indexed && !quad && crate::corner::enabled()
+                && g.targets.NumRenderTargets >= 2 && !g.blend.AlphaToCoverageEnable.as_bool()
+                && g.blend.RenderTarget.iter().take(g.targets.NumRenderTargets as usize)
+                    .all(|b| !b.BlendEnable.as_bool() && !b.LogicOpEnable.as_bool()))
+                .then(|| {
+                    let pixel = ps?;
+                    let px = pixel.translated()?;
+                    if px.stores || px.stores_images || px.stores_by_address { return None; }
+                    let vertices = layout.max_primitives.checked_mul(3)?;
+                    let ordinary = vs.translated()?.host.dxil.len();
+                    let corner = ms.corner_stage()?;
+                    let cost = corner.translated()?.host.dxil.len();
+                    let direct_limit = crate::corner::route(vertices, layout.max_vertices, ordinary, cost)?;
+                    let mut pipeline = HostPipeline::new(&[corner, pixel.clone()], Some(&state), false)?;
+                    pipeline.mesh = true;
+                    Some(Box::new(Corner { pipeline, vertices, direct_limit }))
+                }).flatten();
             let mut stages = vec![vs];
             stages.extend(ps.cloned());
             let mut graphics = HostPipeline::new(&stages, Some(&state), quad)?;
             graphics.mesh = true;
             graphics.name = format!("{shaders:?}").into();
             graphics.mesh_compute = Some(Box::new(MeshCompute {
-                cs: compute, depth_indices, layout, indexed,
+                cs: compute, depth_indices, layout, indexed, corner,
             }));
             Some(graphics)
         };
@@ -1678,7 +1717,7 @@ impl HostPipeline {
             }
             tracing::warn!(shader = %ms.hash, "hybrid mesh: pipeline refused, retrying full compute");
         }
-        if crate::mesh_fallback::fast()
+        if crate::mesh_fallback::lean_vertex()
             && let Some(pair) = ms.mesh_fallback(ps.map(|p| &**p), true)
         {
             if let Some(graphics) = make(pair, false) {

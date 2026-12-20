@@ -36,6 +36,26 @@ struct Shard {
 }
 
 impl Shard {
+    // At most eight probes and one retired block per worker job. Preserve
+    // recently used entries and never drop the final Arc under the lock.
+    fn trim_one(&mut self, target: usize) -> Option<Arc<Vec<u8>>> {
+        if self.used <= target { return None; }
+        for _ in 0..self.order.len().min(8) {
+            let key = self.order.pop_front()?;
+            if let Some((_, used)) = self.data.get_mut(&key)
+                && std::mem::take(used)
+            {
+                self.order.push_back(key);
+                continue;
+            }
+            if let Some((block, _)) = self.data.remove(&key) {
+                self.used -= block.capacity();
+                return Some(block);
+            }
+        }
+        None
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
         *used = true;
@@ -176,6 +196,18 @@ pub(super) fn release_decoded() {
     }
 }
 
+pub(super) fn shed_cold_block() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let Some(shards) = CACHE.get() else { return };
+    let bucket = &shards[NEXT.fetch_add(1, Relaxed) as usize % SHARDS];
+    let target = budget() / 4;
+    if let Ok(mut guard) = bucket.try_lock() {
+        let retired = guard.trim_one(target);
+        drop(guard);
+        drop(retired);
+    }
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
     let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
     let seed = match key.source {
@@ -291,6 +323,7 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     count(hit.is_some(), size as usize, memory);
     match hit {
         Some(data) => Lookup::Hit(data),
+        None if larp_gpu::pager::compact_stream_pressure() => Lookup::Miss(Miss(None)),
         None => Lookup::Miss(Miss(Some((key, limit)))),
     }
 }
@@ -845,6 +878,22 @@ pub(super) mod tests {
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
         cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+    }
+
+    #[test]
+    fn compact_trim_keeps_hot_and_live_blocks_and_stops_at_target() {
+        let mut cache = Shard::default();
+        for i in 0..3 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 24, &mut Vec::new());
+        }
+        let live = cache.data[&key(1)].0.clone();
+        let _ = cache.get(&key(0));
+        drop(cache.trim_one(16));
+        assert_eq!(cache.used, 16);
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_none());
+        assert_eq!(live.as_slice(), &[1; 8]);
+        assert!(cache.trim_one(16).is_none());
     }
 
     #[test]

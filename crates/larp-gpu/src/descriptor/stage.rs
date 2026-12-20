@@ -996,6 +996,11 @@ static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
 static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+
+pub(crate) fn live_entries() -> u64 {
+    TABLE.0.iter().chain(PLACED_TABLE.0.iter()).filter_map(OnceLock::get)
+        .map(|page| u64::from(page.live.load(Relaxed))).sum()
+}
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -2306,7 +2311,10 @@ pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    let stressed = crate::cardmem::pressure_level() >= 3;
+    let interval = if stressed { 2 } else { SWEEP_FRAMES };
+    let idle = if stressed { 2 } else { IDLE_FRAMES };
+    if frame < last + interval || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
     let now = frame + 1;
@@ -2323,7 +2331,7 @@ pub(crate) fn sweep() {
                     continue;
                 }
                 let key = e.key.load(Acquire);
-                if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+                if key != 0 && (used + idle >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                     continue;
                 }
                 if key != 0 {
@@ -2364,7 +2372,7 @@ pub(crate) fn sweep() {
         {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle < now)
                 .map(|(key, _)| *key)
                 .collect();
             if !idle.is_empty() {

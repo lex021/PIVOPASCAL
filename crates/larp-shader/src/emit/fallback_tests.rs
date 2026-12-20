@@ -331,6 +331,33 @@ fn a_mesh_program_as_compute_keeps_each_dword_of_its_vertices_in_a_column() {
 /// What a mesh program run as compute gives each primitive lies as its vertices do: a column for each dword, past the one
 /// of the index words.
 #[test]
+fn linked_depth_omits_unused_columns_and_keeps_index_and_position() {
+    lower::TEST_MESH_COMPUTE.set(Some(true));
+    let full = triangle_mesh_with(TRIANGLE, true).unwrap();
+    let layout = full.mesh_out.as_ref().unwrap();
+    let full_stores = places("rawBufferStore.i32", &known(9, 2, 0));
+    let (vs, reads) = mesh_vs_linked(layout, None).unwrap();
+    validate("linked depth vertex", &vs);
+    assert!(reads.saves_stores(layout));
+    assert!(reads.keeps(true, 0));
+    assert!(!reads.keeps(true, 4));
+    assert!(!reads.keeps(true, 8));
+    for at in [0, 4, 8, 12] { assert!(reads.keeps(false, at)); }
+    let lean = lower::with_mesh_reads(reads, || triangle_mesh_with(TRIANGLE, true)).unwrap();
+    let lean_stores = places("rawBufferStore.i32", &known(9, 2, 0));
+    validate("linked depth compute", &lean.dxil);
+    assert_eq!(lean.mesh_out, full.mesh_out);
+    assert_eq!(lean_stores, full_stores[..full_stores.len() - 2]);
+    let ps = container::build(&[(b"ISG1", &container::signature(&[SigElement { row: Some(1), ..primitive_data() }], false))]);
+    let (_, shaded) = mesh_vs_linked(layout, Some(&ps)).unwrap();
+    assert!(shaded.keeps(true, 4) && shaded.keeps(true, 8));
+    assert!(!shaded.saves_stores(layout));
+    let restored = triangle_mesh_with(TRIANGLE, true).unwrap();
+    lower::TEST_MESH_COMPUTE.set(None);
+    assert_eq!(restored.dxil, full.dxil);
+}
+
+#[test]
 fn per_primitive_outputs_lie_in_columns_past_the_index_words() {
     let slot = |group: u32| 256 + group * (32 * 16 + 32 * 12);
     let columns = |group: u32, primitive: u32| [512, 640, 768].map(|column| slot(group) + column + 4 * primitive);

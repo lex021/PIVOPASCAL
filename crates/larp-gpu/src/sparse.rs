@@ -79,7 +79,9 @@ const NORMAL_IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
 
 fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
-    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+    if level >= 3 || over_budget() { PRESSURE_IDLE_US }
+    else if level == 2 { 1_000_000 }
+    else { NORMAL_IDLE_US }
 }
 
 fn idle_timeout_us() -> u64 {
@@ -771,7 +773,7 @@ mod tests {
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
         assert_eq!(idle_timeout_for(0, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(2, || false), 2_000_000);
+        assert_eq!(idle_timeout_for(2, || false), 1_000_000);
         assert_eq!(idle_timeout_for(0, || true), 500_000);
         assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
         assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
@@ -785,8 +787,8 @@ mod tests {
         let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
         assert_eq!(cutoff(500_000, false), None);
         assert_eq!(cutoff(500_000, true), Some(at));
-        assert_eq!(cutoff(1_999_999, false), None);
-        assert_eq!(cutoff(2_000_000, false), Some(at));
+        assert_eq!(cutoff(999_999, false), None);
+        assert_eq!(cutoff(1_000_000, false), Some(at));
         assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
     }
 

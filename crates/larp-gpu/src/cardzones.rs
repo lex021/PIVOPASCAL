@@ -909,6 +909,35 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        // Include the long tail, before trimming to the top 40. Exclude gaps and
+        // overlapping subtotals. Keep queue timelines separate.
+        let mut totals = [0.0; 6];
+        for (label, s) in &sums {
+            // Only a sustained upload collapse warrants the expensive copy path.
+            // Discard the slowest timestamp so a single stall cannot trip it.
+            // Reuse existing completed timestamps, without a new readback or wait.
+            if queue == 0 && label == "layer: heap scatter upload"
+                && frames >= 8.0 && s.stretches as f64 >= frames
+                && ms(s.ticks.saturating_sub(s.longest)) / frames > 45.0
+                && std::env::var("LARP_HEAP_SCATTER_GUARD").as_deref() == Ok("1")
+                && crate::heapfeed::heap_scatter_enabled()
+            {
+                // The normal fallback flushes any pending prelude and orders the
+                // copy queue behind the last scatter fence.
+                crate::heapfeed::note_heap_scatter_failed();
+                tracing::warn!(ms_per_frame = ms(s.ticks) / frames,
+                    "heap scatter guard: switching subsequent uploads to the copy queue");
+            }
+            let bin = if label.starts_with(MESH_DISPATCH) { 0 }
+                else if label.starts_with(MESH_DRAW) { 1 }
+                else if label.starts_with(DRAWS) { 2 }
+                else if label.starts_with("compute ") { 3 }
+                else if label.starts_with("layer:") { 4 }
+                else { 5 };
+            totals[bin] += ms(s.ticks) / frames;
+        }
+        tracing::info!("GPU totals queue={queue} frames={frames:.0} ms/frame mesh_cs={:.3} mesh_draw={:.3} draws={:.3} compute={:.3} layer={:.3} other={:.3}",
+            totals[0], totals[1], totals[2], totals[3], totals[4], totals[5]);
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {

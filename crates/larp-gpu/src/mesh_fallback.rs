@@ -338,6 +338,44 @@ fn a_window_holds_the_largest_sampled_run() {
     assert!(WINDOW_MIB << 20 >= 30_690 << 10);
 }
 
+// Each span is retained for the process. Empty space on the loading
+// screen is not room we can spend permanently. Limit batch width, never
+// the capacity of an individual run: draw.rs flushes at FULL_WINDOWS.
+fn automatic_windows(
+    physical: u64,
+    figures: Option<crate::cardmem::Figures>,
+    compact: bool,
+    corner: bool,
+    bytes: u64,
+) -> u32 {
+    let budget = figures.map_or(0, |f| f.budget);
+    let usable = match (physical, budget) {
+        (0, n) | (n, 0) => n,
+        (a, b) => a.min(b),
+    };
+    if usable > 0 && usable <= (8 << 30) {
+        return if usable <= (6 << 30) { 8 } else { 12 };
+    }
+    if compact { return 16; }
+    if !corner { return 24; }
+    let free = figures.map_or(0, |f| f.target().min(f.system).saturating_sub(f.used));
+    let affordable = free.saturating_sub(1 << 30) / bytes;
+    if affordable >= 32 { 32 } else if affordable >= 28 { 28 } else { 24 }
+}
+
+#[test]
+fn mesh_window_backing_is_bounded_even_on_an_empty_loading_screen() {
+    use crate::cardmem::Figures;
+    let size = WINDOW_MIB << 20;
+    let f = Figures { budget: 7085 << 20, system: 7085 << 20, used: 0 };
+    assert_eq!(automatic_windows(8 << 30, Some(f), false, true, size), 12);
+    assert_eq!(automatic_windows(8 << 30, None, false, true, size), 12);
+    assert_eq!(automatic_windows(6 << 30, Some(f), false, true, size), 8);
+    let large = Figures { budget: 11 << 30, system: 11 << 30, used: 0 };
+    assert_eq!(automatic_windows(12 << 30, Some(large), false, true, size), 32);
+    assert_eq!(automatic_windows(12 << 30, Some(large), true, true, size), 16);
+}
+
 /// The windows for batched indirect runs ([`Windows`]), made at the first ask; `None` with
 /// batches off, `LARP_MESH_WINDOWS` 0, below tiled resources tier 2, or where the reserved
 /// buffer or its memory cannot be had (said): indirect runs then take a slot of the buffer.
@@ -345,7 +383,13 @@ pub(crate) fn windows() -> Option<&'static Windows> {
     static WINDOWS: std::sync::OnceLock<Option<Windows>> = std::sync::OnceLock::new();
     WINDOWS
         .get_or_init(|| {
-            let count = windows_asked();
+            let requested = windows_asked();
+            let count = if requested == 24 {
+                let figures = crate::cardmem::figures();
+                let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+                automatic_windows(physical, figures, crate::pipeline::compact_memory(),
+                    crate::corner::enabled(), window_mib_asked() << 20)
+            } else { requested };
             if count == 0 || !batching() {
                 return None;
             }
@@ -423,12 +467,20 @@ pub(crate) const BATCH_LARGEST: usize = 8;
 /// Runs of the hybrid path drawn indexed.
 pub(crate) const INDEXED: usize = 9;
 pub(crate) const GUARDED: usize = 10;
-pub(crate) const WHY_FIRST: usize = 11;
+pub(crate) const PACKED_HEADERS: usize = 11;
+pub(crate) const INDEX_REUSE: usize = 12;
+pub(crate) const WHY_FIRST: usize = 13;
+
+pub(crate) fn shared_indices() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
+        && !turned_off("LARP_MESH_SHARED_INDICES"))
+}
 
 /// Preserve the ordinary zero-fill for shaders without a proven final store.
 pub(crate) fn single_write() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+    cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
         && *ON.get_or_init(|| !turned_off("LARP_MESH_SINGLE_WRITE"))
 }
 
@@ -445,7 +497,7 @@ pub(crate) fn compact_bytes() -> u32 {
 /// group counts, so it always uses the unmodified producer.
 pub(crate) fn compact_depth() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+    cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
         && larp_shader::emit::host_max_wave() == 32
         && *ON.get_or_init(|| !turned_off("LARP_MESH_COMPACT_DEPTH"))
 }
@@ -454,7 +506,7 @@ pub(crate) fn compact_depth() -> bool {
 /// already checked the next indirect command and will push it on this list.
 pub(crate) fn chain_windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "quiet") && !turned_off("LARP_MESH_CHAIN_WINDOWS"))
+    *ON.get_or_init(|| cfg!(feature = "game-paths") && !turned_off("LARP_MESH_CHAIN_WINDOWS"))
 }
 
 /// The experimental route is selectable without changing the user profile.
@@ -558,6 +610,10 @@ pub(crate) fn counts_text(frames: f64) -> String {
     if counts[INDEXED] != 0 {
         s.push_str(&format!(", {:.1} hybrid indexed", per(counts[INDEXED])));
     }
+    if counts[PACKED_HEADERS] != 0 || counts[INDEX_REUSE] != 0 {
+        s.push_str(&format!(", {:.1} packed headers, {:.1} index binds saved",
+            per(counts[PACKED_HEADERS]), per(counts[INDEX_REUSE])));
+    }
     if single > 0 {
         s.push_str(&format!(", {:.1} one by one ({:.1} with queries open)", per(single), per(queries)));
     }
@@ -597,8 +653,8 @@ pub(crate) fn counts_text(frames: f64) -> String {
 /// With `w`, the headers (host addresses) are in the windows, which go
 /// through the same states while the buffer goes straight to its unordered
 /// state; the windows are left alone in a batch with no indirect run.
-/// Whether the list's compute root signature and pipeline were replaced: the headers were written by a dispatch
-/// (`crate::mesh_headers`), as they are unless it cannot be recorded.
+/// Returns (compute state replaced, shared index view of the windows).
+/// Only the packed writer emits nonzero StartIndexLocation values.
 ///
 /// # Safety
 /// An open list, buffer in COMMON, windows in windows_before. A capacity
@@ -609,7 +665,7 @@ pub(crate) unsafe fn batch_begin(
     w: Option<&Windows>,
     headers: &[(u64, u32, bool)],
     windows_before: D3D12_RESOURCE_STATES,
-) -> bool {
+) -> (bool, bool) {
     let list: &ID3D12GraphicsCommandList7 = &host_list.list7;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -619,17 +675,21 @@ pub(crate) unsafe fn batch_begin(
         if headers.is_empty() {
             let b = b.expect("direct batch needs a buffer");
             list.ResourceBarrier(&[transition(&b.resource, common, unordered)]);
-            return false;
+            return (false, false);
         }
         let unordered_all = || {
             let mut barriers = w.map_or_else(Default::default, |w| w.transitions(windows_before, unordered));
             barriers.extend(b.map(|b| transition(&b.resource, common, unordered)));
             list.ResourceBarrier(&barriers);
         };
-        if crate::mesh_headers::write(host_list, headers, unordered_all) {
+        let packed = shared_indices()
+            && w.is_some_and(|w| w.parts.len() == 1 && headers.len() <= w.count as usize
+                && headers.first().is_some_and(|h| h.0 == w.va_at(0)))
+            && crate::mesh_headers::write_windows(host_list, headers, unordered_all);
+        if packed || crate::mesh_headers::write(host_list, headers, unordered_all) {
             // Only the indirect headers are touched by this kernel. With
             // windows, direct runs use another resource and never touch them.
-            if fast() {
+            if scoped_headers() {
                 if let Some(w) = w {
                     let waits: smallvec::SmallVec<[_; 2]> =
                         w.parts.iter().map(|p| crate::host::uav_barrier_for(p.resource())).collect();
@@ -641,7 +701,7 @@ pub(crate) unsafe fn batch_begin(
                 let wait = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
                 list.ResourceBarrier(&[wait]);
             }
-            return true;
+            return (true, packed);
         }
         let params: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> = headers
             .iter()
@@ -669,7 +729,7 @@ pub(crate) unsafe fn batch_begin(
             }
         }
     }
-    false
+    (false, false)
 }
 
 /// After a batch's last dispatch: the buffer readable by the draws (and by
@@ -1019,6 +1079,21 @@ pub(crate) fn header_len(indexed: bool) -> usize {
     if indexed { 5 } else { 4 }
 }
 
+// The old "fast" experiment also gave ExecuteIndirect a GPU count pointer
+// for every dispatch. Keep the two independent optimizations separate from
+// that slow path. No new GPU queries, buffer reads or decisions per run.
+pub(crate) fn lean_vertex() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    fast() || *ON.get_or_init(|| cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
+        && !turned_off("LARP_MESH_LEAN_VERTEX"))
+}
+
+fn scoped_headers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    fast() || *ON.get_or_init(|| cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
+        && !turned_off("LARP_MESH_SCOPED_HEADERS"))
+}
+
 /// A/B switch for the old predicated DRAW only. Never change the game's DISPATCH count.
 pub(crate) fn draw_reference() -> bool {
     static REFERENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1039,12 +1114,20 @@ fn read_state(indexed: bool) -> D3D12_RESOURCE_STATES {
 
 /// Bind just the dense data after the argument header, within this run.
 pub(crate) unsafe fn bind_indices(list: &ID3D12GraphicsCommandList, va: u64, bytes: u64) {
+    // SAFETY: the run fits in one slot.
+    unsafe { bind_index_span(list, va, bytes.min(SLOT_BYTES)) };
+}
+
+/// One R32 view covering the runs of a single resource. Each draw uses
+/// its own byte offset / 4 as StartIndexLocation. No change to BaseVertex.
+/// The caller checks the span, lifetime and INDEX_BUFFER state.
+pub(crate) unsafe fn bind_index_span(list: &ID3D12GraphicsCommandList, va: u64, bytes: u64) {
     use windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
     let header = u64::from(larp_shader::emit::MESH_OUT_HEADER);
     let view = D3D12_INDEX_BUFFER_VIEW {
         BufferLocation: va + header,
-        SizeInBytes: bytes.saturating_sub(header).min(SLOT_BYTES - header) as u32,
+        SizeInBytes: u32::try_from(bytes.saturating_sub(header)).expect("mesh index span"),
         Format: DXGI_FORMAT_R32_UINT,
     };
     // SAFETY: the caller keeps the buffer live in INDEX_BUFFER state.

@@ -972,18 +972,20 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let spare = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+        // detach_host replaced the submitted list with a clean closed spare.
+        let spare = list.taken.swap(false, std::sync::atomic::Ordering::Relaxed) && !list.lazy_back;
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
-    }
+        spare
+    };
     with_state(this, |host, state| {
-        host.reset();
+        host.reset_for_recording(spare);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

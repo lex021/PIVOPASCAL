@@ -359,6 +359,8 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+pub(crate) fn generation_requested() -> bool { asked() != 0 }
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     !crate::xefg::on() && {
@@ -1173,7 +1175,7 @@ impl Presenting {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         let (sync_interval, flags) = crate::host::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        crate::host::presented(crate::reflex::dxgi_present(|| unsafe { self.swap_chain.Present(sync_interval, flags) }));
         PRESENTED.fetch_add(1, Relaxed);
     }
 

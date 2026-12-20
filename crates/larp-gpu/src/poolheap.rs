@@ -550,6 +550,23 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             ends.insert(spot, end);
         }
     }
+    // The old first-fit search can place a member only at zero or at an
+    // earlier member's end. It misses legal positions inside a shared tail.
+    // Run once at layout creation. Preserve the old layout on ties, on a
+    // disabled overlap guard, or if any validation/size check fails.
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if limit_overlap && *TIGHT.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_PACK_TAILS")) {
+        for there in &mut placed {
+            if let Some(better) = pack_tails(there, |i| ones[i].alignment, |i, j| {
+                if shares[i][j] { allow(i, j) } else { 0 }
+            }) {
+                for &(at, _, index) in &better {
+                    offsets[index] = at;
+                }
+                *there = better;
+            }
+        }
+    }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -714,9 +731,89 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
+type Placement = (u64, u64, usize);
+
+/// A previous interval [a,b) can overlap the new one by at most m bytes.
+/// If both are longer than m, the two legal regions are end <= a+m or
+/// start >= b-m. Visiting forbidden intervals in order of a+m gives the
+/// lowest aligned fit in one pass. No changes to the common-page test,
+/// heap type, cast list, allocation size or driver alignment.
+fn pack_tails(
+    original: &[Placement],
+    alignment: impl Fn(usize) -> u64,
+    allowed: impl Fn(usize, usize) -> u64,
+) -> Option<Vec<Placement>> {
+    if original.len() < 2 { return None; }
+    let granule = original.iter().map(|p| alignment(p.2)).max()?.max(PAGE as u64);
+    let extent = |items: &[Placement]| items.iter().map(|p| p.1).max()?.checked_next_multiple_of(granule);
+    let limit = extent(original)?;
+    let mut result = Vec::<Placement>::with_capacity(original.len());
+    let mut blocked = Vec::with_capacity(original.len());
+    for &(from, to, i) in original {
+        let size = to.checked_sub(from)?;
+        let align = alignment(i);
+        if size == 0 || !align.is_power_of_two() { return None; }
+        blocked.clear();
+        for &(a, b, j) in &result {
+            let m = allowed(i, j);
+            if m < size.min(b - a) {
+                blocked.push((a + m, b - m));
+            }
+        }
+        blocked.sort_unstable();
+        let mut start = 0u64;
+        for &(left, right) in &blocked {
+            if start.checked_add(size)? <= left { break; }
+            if start < right { start = right.checked_next_multiple_of(align)?; }
+        }
+        let end = start.checked_add(size)?;
+        if end > limit { return None; }
+        result.push((start, end, i));
+    }
+    if extent(&result)? >= limit { return None; }
+    // Fail closed on any invalid pair, even in an optimized build.
+    for (n, &(a, b, i)) in result.iter().enumerate() {
+        for &(c, d, j) in &result[..n] {
+            if b.min(d).saturating_sub(a.max(c)) > allowed(i, j) { return None; }
+        }
+    }
+    Some(result)
+}
+
 #[cfg(test)]
 mod reset_tests {
     use super::*;
+
+    #[test]
+    fn alias_tail_fits_only_proven_common_bytes() {
+        let p = PAGE as u64;
+        let old = [(0, 8*p, 0), (8*p, 14*p, 1), (14*p, 18*p, 2)];
+        let new = pack_tails(&old, |_| p, |i,j| if (i,j) == (1,0) { 3*p } else { 0 }).unwrap();
+        assert_eq!(new, [(0,8*p,0), (5*p,11*p,1), (11*p,15*p,2)]);
+        assert!(pack_tails(&old, |_| p, |_,_| 0).is_none());
+        assert!(pack_tails(&old, |_| p, |_,_| p-1).is_none());
+        assert!(pack_tails(&old, |_| 0, |_,_| p).is_none());
+    }
+
+    #[test]
+    fn alias_tail_matches_aligned_exhaustive_search() {
+        let p = PAGE as u64;
+        for seed in 0..96u64 {
+            let align = |i: usize| p << ((seed + i as u64) % 3);
+            let cap = |i: usize,j: usize| p * ((i as u64*13 + j as u64*7 + seed) % 11) / 2;
+            let old: Vec<_> = (0..12usize).map(|i| {
+                let start = 16*p*i as u64;
+                (start, start + p*(1+(seed*7+i as u64*3)%12), i)
+            }).collect();
+            let packed = pack_tails(&old, align, cap).unwrap();
+            for (i, &(a,b,k)) in packed.iter().enumerate() {
+                let len = old[i].1 - old[i].0;
+                let first = (0..=a).step_by(align(i) as usize).find(|&x|
+                    packed[..i].iter().all(|&(c,d,j)| d.min(x+len).saturating_sub(x.max(c)) <= cap(i,j)));
+                assert_eq!((Some(a), b-a, k), (first, len, i));
+            }
+        }
+    }
 
     fn layout(placement: u64, key: u64) -> Layout {
         Layout {

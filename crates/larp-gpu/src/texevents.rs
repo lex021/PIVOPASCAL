@@ -2714,6 +2714,7 @@ pub(crate) fn released(start: usize, len: usize) {
 /// else.
 pub fn unmapped(at: usize, len: usize) {
     let _ = release(at as u64, len as u64, UNMAPS);
+    crate::resource::placed_unmapped(at as u64, len as u64);
 }
 
 /// The title is giving the view slot at `handle` back to its pool of
@@ -3412,6 +3413,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
         crate::resource::textures_at(address)
     } else {
         vec![crate::resource::AtAddress {
+            _pin: None,
             resource,
             placed: false,
             desc,
@@ -3523,7 +3525,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         add(LOCK_NO_HOST, 1);
         return;
     };
-    let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
+    let t = crate::resource::AtAddress { _pin: None, resource, placed: false, desc, host: Some(host) };
     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
 }
 
@@ -3548,6 +3550,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
     let kind = crate::resource::creation(resource);
     add(OBJECT_MADE + kind.index(), 1);
     let t = crate::resource::AtAddress {
+        _pin: None,
         resource,
         placed: kind == crate::resource::Creation::PlacedView,
         desc,

@@ -772,6 +772,176 @@ impl Module {
         }
     }
 
+    // Encode small, fixed neighbouring texel offsets in TextureLoad itself.
+    // Only plain Texture2D SRVs with unused offsets. No change to the mip,
+    // format, sampling mode, order of reads, or any floating-point operation.
+    fn light_texel_offsets(&self, id: u32) -> Option<[(V, u32); 2]> {
+        let args = self.call_args(V::Inst(id), "dx.op.textureLoad.f32")?;
+        if args.len() != 9 || !args[5..].iter().all(|v| {
+            matches!(*v, V::Const(i) if matches!(self.consts[i as usize].1, Const::Undef))
+        }) { return None; }
+        let [_, _, V::Const(props)] = self.call_args(args[1], "dx.op.annotateHandle")? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[*props as usize].1 else { return None };
+        if self.int_k(V::Const(*words.first()?)) != Some((32, 2)) { return None; }
+        let split = |v| {
+            if let Some(&Op::Bin(Bin::Add, a, b)) = self.op_of(v) {
+                for (base, offset) in [(a, b), (b, a)] {
+                    if let Some((32, k @ 1..=7)) = self.int_k(offset) {
+                        return (base, k as u32);
+                    }
+                }
+            }
+            (v, 0)
+        };
+        let xy = [split(args[3]), split(args[4])];
+        (xy[0].1 != 0 || xy[1].1 != 0).then_some(xy)
+    }
+
+    pub(crate) fn schedule_lighting_reads(&mut self) {
+        if !super::exchanges::lighting(crate::emit::by_hash::current_hash())
+            || std::env::var("LARP_LIGHT_WAVES").as_deref() == Ok("0")
+        { return; }
+        let mut folded = false;
+        for b in 0..self.blocks.len() {
+            let mut body = std::mem::take(&mut self.blocks[b].body);
+            for pos in 0..body.len() {
+                let id = body[pos];
+                if let Some([(x, dx), (y, dy)]) = self.light_texel_offsets(id) {
+                    let offsets = [self.i32(dx), self.i32(dy)];
+                    if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                        args[3..5].copy_from_slice(&[x, y]);
+                        args[6..8].copy_from_slice(&offsets);
+                        folded = true;
+                    }
+                }
+                // Bring one raw SRV read forward into independent arithmetic.
+                // Keep its adjacent address add with it. Never cross another
+                // read, wave operation, barrier, write or control-flow edge.
+                let Some((_, args, _)) = self.raw_srv_load(id) else { continue };
+                let mut first = pos;
+                if pos > 0 && args.get(2) == Some(&V::Inst(body[pos - 1]))
+                    && matches!(self.insts[body[pos - 1] as usize].op, Op::Bin(Bin::Add, ..))
+                { first -= 1; }
+                let mut dest = first;
+                for i in (first.saturating_sub(16)..first).rev() {
+                    let prev = body[i];
+                    match &self.insts[prev as usize].op {
+                        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+                        | Op::Extract(..) | Op::Gep(..) => {}
+                        Op::Call(f, _) if self.funcs[*f as usize].attr == Some(Attr::ReadNone)
+                            && effect(&self.funcs[*f as usize]) == Effect::Pure => {}
+                        _ => break,
+                    }
+                    let mut dependency = false;
+                    for &step in &body[first..=pos] {
+                        for_each_operand(&self.insts[step as usize].op, |v| {
+                            dependency |= v == V::Inst(prev);
+                        });
+                    }
+                    if dependency { break; }
+                    dest = i;
+                }
+                if first - dest >= 4 {
+                    body[dest..=pos].rotate_right(pos + 1 - first);
+                }
+            }
+            self.blocks[b].body = body;
+        }
+        if folded { self.drop_dead(); }
+    }
+
+    // Legacy multiplication returns +0 even for 0 * NaN and 0 * infinity.
+    // Analyse one factor at a time: if y is finite, the x == 0 check can
+    // only affect the sign of a zero. Do not elide it on an observable path.
+    // Run after retyping and contraction, when integer register traffic has
+    // been resolved and the product will not be folded into a new FMad here.
+    pub(crate) fn reduce_product_guards(&mut self) {
+        let Some(float) = self.ty_f32 else { return };
+        let strict = self.strict_fp_insts();
+        let fast_math = |id: u32| {
+            let inst = &self.insts[id as usize];
+            self.fast_fp && inst.ty == float && !strict[id as usize]
+                && matches!(inst.op, Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..))
+                && !matches!(inst.op, Op::Bin(Bin::Sub, a, _) if self.f32_value(a) == Some(0.0))
+        };
+        let mut sensitive = vec![false; self.insts.len()];
+        let mut pending = Vec::new();
+        let mark = |v, sensitive: &mut [bool], pending: &mut Vec<u32>| {
+            if let V::Inst(i) = v && !sensitive[i as usize] {
+                sensitive[i as usize] = true;
+                pending.push(i);
+            }
+        };
+        // Propagate sign observability backwards through SSA, including
+        // cycles. Integer bit inspection, division, stores and unknown calls
+        // are sinks. Comparisons, numeric conversion and abs discard the sign.
+        for b in &self.blocks {
+            for &id in b.phis.iter().chain(&b.body) {
+                let inst = &self.insts[id as usize];
+                match &inst.op {
+                    Op::Cmp(p, ..) if *p < 16 => continue,
+                    Op::Cast(Cast::FpToSi | Cast::FpToUi, _) => continue,
+                    Op::Select(..) | Op::Phi(_) | Op::Cast(Cast::Bitcast, _) => continue,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, ..) if inst.ty == float => continue,
+                    Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                        && args.first().and_then(|&v| self.int_value(v)) == Some(6) => continue,
+                    _ => for_each_operand(&inst.op, |v| mark(v, &mut sensitive, &mut pending)),
+                }
+            }
+        }
+        while let Some(i) = pending.pop() {
+            // This is the same no-signed-zeros contract as the DXIL writer.
+            // Stop only at an existing fast arithmetic consumer. Bitcasts,
+            // signed negation, division and strict operations stay sensitive.
+            if fast_math(i) { continue; }
+            for_each_operand(&self.insts[i as usize].op, |v| mark(v, &mut sensitive, &mut pending));
+        }
+        let mut repl = vec![None; self.insts.len()];
+        let mut changed = false;
+        for b in &self.blocks {
+            for &id in &b.body {
+                let i = id as usize;
+                if sensitive[i] || strict[i] || self.insts[i].ty != float { continue; }
+                let Op::Select(test, zero, product) = self.insts[i].op else { continue };
+                if self.f32_value(zero).map(f32::to_bits) != Some(0) { continue; }
+                let Some(&Op::Bin(Bin::Mul, a, b)) = self.op_of(product) else { continue };
+                if matches!(product, V::Inst(p) if strict[p as usize]) { continue; }
+                let removable = |cond: V| {
+                    let Some(&Op::Cmp(pred::OEQ, lhs, rhs)) = self.op_of(cond) else { return false };
+                    let tested = if self.f32_value(lhs) == Some(0.0) { rhs }
+                        else if self.f32_value(rhs) == Some(0.0) { lhs }
+                        else { return false };
+                    let other = if tested == a { b } else if tested == b { a } else { return false };
+                    self.bounded(other, 5).is_some()
+                };
+                let keep = if let Some(&Op::Bin(Bin::Or, x, y)) = self.op_of(test) {
+                    match (removable(x), removable(y)) {
+                        (true, true) => None,
+                        (false, true) => Some(x),
+                        (true, false) => Some(y),
+                        (false, false) => continue,
+                    }
+                } else if removable(test) {
+                    None
+                } else {
+                    continue;
+                };
+                if let Some(cond) = keep {
+                    self.insts[i].op = Op::Select(cond, zero, product);
+                } else {
+                    repl[i] = Some(product);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.rewrite_values(&repl);
+            self.drop_dead();
+        }
+    }
+
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
             return None;
@@ -4670,6 +4840,22 @@ impl Module {
         }
         self.rewrite_values(&repl);
         true
+    }
+
+    // Pascal's physical lane number does not depend on the active mask.
+    // Reuse the first entry query before CSE so that the dependent lane
+    // arithmetic can also merge. Ballots and lane reads stay convergent.
+    pub(super) fn share_light_lane(&mut self, entry: usize) {
+        let is_lane = |i: u32| matches!(&self.insts[i as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveGetLaneIndex");
+        let Some(&first) = self.blocks[entry].body.iter().find(|&&i| is_lane(i)) else { return };
+        let mut repl = vec![None; self.insts.len()];
+        for block in &self.blocks {
+            for &id in &block.body {
+                if id != first && is_lane(id) { repl[id as usize] = Some(V::Inst(first)); }
+            }
+        }
+        self.rewrite_values(&repl);
     }
 
     fn rewrite_values(&mut self, repl: &[Option<V>]) {
@@ -15011,14 +15197,14 @@ impl Module {
                 sink_remat: SinkRematMode::None,
                 wide_shifted_loads: false,
             },
-            OptProfile::RematOnly => OptConfig {
+            OptProfile::RematOnly | OptProfile::RematWide => OptConfig {
                 cse: CseScope::AllCrossBlock,
                 dom_loads: true,
                 hoist_heap_handles: true,
                 licm: LicmMode::Full,
                 descriptors: DescMode::Full,
                 sink_remat: SinkRematMode::CrossBlockAndRemat,
-                wide_shifted_loads: false,
+                wide_shifted_loads: resolved == OptProfile::RematWide,
             },
             OptProfile::BalancedRemat => OptConfig {
                 cse: CseScope::LocalPressureOps,

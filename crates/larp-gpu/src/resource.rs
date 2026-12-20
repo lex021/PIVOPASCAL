@@ -159,7 +159,14 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+// CPU layout cache from skuza-oss/vodka v0.8.1 (da4549a).
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    // Some callers consume the planes. Keep their owned result independent
+    // while sizing and placed-resource lookups share the immutable layout.
+    shared_texture_layout(desc).map(|t| (*t).clone())
+}
+
+fn layout_key(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,18 +187,77 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
         depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
+        mips: mip_count(desc),
         format: desc.format,
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
+
+// Adapted from joshdude/PengVIn 9293224623de3e6800214d2cdaad20cc475cdb5d
+// (GPL-3.0-or-later). Cache CPU layouts only, never resources or GPU addresses.
+// Four ways per shard bound storage and avoid a global flush on streaming misses.
+const LAYOUT_SHARDS: usize = 1024;
+const LAYOUT_WAYS: usize = 4;
+type LayoutEntry = (texture::TextureDesc, Option<Arc<texture::Texture>>);
+
+struct LayoutShard {
+    entries: [Option<LayoutEntry>; LAYOUT_WAYS],
+    next: usize,
+}
+
+impl LayoutShard {
+    const fn new() -> Self {
+        Self { entries: [const { None }; LAYOUT_WAYS], next: 0 }
+    }
+
+    fn find(&self, key: &texture::TextureDesc) -> Option<&Option<Arc<texture::Texture>>> {
+        self.entries.iter().flatten().find(|(k, _)| k == key).map(|(_, value)| value)
+    }
+}
+
+fn layout_shard(key: texture::TextureDesc) -> usize {
+    use std::hash::BuildHasher;
+    // Hash only selects the shard. Equality checks the full input to Texture::new.
+    let texture::TextureDesc { dimension, width, height, depth_or_array, mips, format, samples, swizzle } = key;
+    let hash = crate::host::FastHash::default().hash_one((
+        dimension as u32, width, height, depth_or_array, mips, format, samples, swizzle,
+    ));
+    hash as usize % LAYOUT_SHARDS
+}
+
+fn cached_layout(shard: &RwLock<LayoutShard>, key: texture::TextureDesc) -> Option<Arc<texture::Texture>> {
+    if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).find(&key) {
+        return hit.clone();
+    }
+
+    // Build outside both locks, including on unsupported layouts (cached None).
+    let made = texture::Texture::new(&key).ok().map(Arc::new);
+    let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = shard.find(&key) {
+        return hit.clone();
+    }
+    let next = shard.next;
+    let old = shard.entries[next].replace((key, made.clone()));
+    shard.next = (next + 1) % LAYOUT_WAYS;
+    drop(shard);
+    drop(old);
+    made
+}
+
+fn shared_texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture>> {
+    static LAYOUTS: [RwLock<LayoutShard>; LAYOUT_SHARDS] =
+        [const { RwLock::new(LayoutShard::new()) }; LAYOUT_SHARDS];
+    let key = layout_key(desc)?;
+    cached_layout(&LAYOUTS[layout_shard(key)], key)
+}
+
+use std::sync::{Arc, RwLock};
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
 /// aligned), textures their console layout (formats it does not know:
@@ -199,7 +265,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
+        && let Some(t) = shared_texture_layout(desc)
     {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
@@ -1302,14 +1368,8 @@ fn evented_from_creation(this: This, kind: Creation) {
     }
     let address = r.data() as u64;
     let size = footprint(&r.desc).map_or(0, |f| f.size);
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed {
-        let p = p as This;
+    for pin in placed_at(address) {
+        let p = pin.0 as This;
         if !within(p, size) {
             continue;
         }
@@ -2089,7 +2149,7 @@ fn shape_of(
 }
 
 /// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
+/// (including pending evictions), for the memory line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
@@ -2867,6 +2927,7 @@ static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> 
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
+    pub(crate) _pin: Option<PlacedPin>,
     /// The resource (an object the title created there, or one
     /// [`texture_at`] made for placed views there); a key only once the
     /// lock that found it is let go.
@@ -2887,16 +2948,13 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
         let host = r.host.made.get().map(|(h, _)| h.clone());
-        AtAddress { resource: this, placed, desc: r.desc, host }
+        AtAddress { resource: this, placed, desc: r.desc, host, _pin: None }
     };
-    // Kept for the run ([`PLACED_TEXTURES`]).
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &r)| r)
-        .collect();
-    let mut found: Vec<AtAddress> = placed.into_iter().map(|r| at(r as This, true)).collect();
+    let mut found: Vec<AtAddress> = placed_at(address).into_iter().map(|pin| {
+        let mut found = at(pin.0 as This, true);
+        found._pin = Some(pin);
+        found
+    }).collect();
     // Under the table's lock: a texture leaves it before it is freed.
     let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
@@ -2981,14 +3039,8 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
             let _ = write!(out, "; object {}", one(o as This));
         }
     }
-    let placed: Vec<usize> = PLACED_TEXTURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((address, [0; 14])..=(address, [u32::MAX; 14]))
-        .map(|(_, &p)| p)
-        .collect();
-    for p in placed.into_iter().filter(|&p| Some(p as This) != viewed) {
-        let _ = write!(out, "; for placed views {}", one(p as This));
+    for pin in placed_at(address).into_iter().filter(|p| Some(p.0 as This) != viewed) {
+        let _ = write!(out, "; for placed views {}", one(pin.0 as This));
     }
     out
 }
@@ -3035,7 +3087,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     if d.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&d)?;
+    let t = shared_texture_layout(&d)?;
     Some(t.planes.first()?.layout.clone())
 }
 
@@ -3067,10 +3119,182 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address),
-/// and so is its host texture once made.
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
+/// A resolved shader view contains a raw object pointer. Keep its owner
+/// pinned from the address lookup through descriptor creation and staging.
+/// The table owns the creation reference. Its last pin goes through retire.
+pub(crate) struct PlacedOwner(usize);
+pub(crate) type PlacedPin = std::sync::Arc<PlacedOwner>;
+
+impl PlacedOwner {
+    pub(crate) fn address(&self) -> usize { self.0 }
+}
+
+impl Drop for PlacedOwner {
+    fn drop(&mut self) {
+        resource_release(self.0 as This);
+    }
+}
+
+type PlacedKey = (u64, [u32; 14]);
+struct PlacedRecord {
+    pin: PlacedPin,
+    seen: u64,
+}
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<PlacedKey, PlacedRecord>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn placed_at(address: u64) -> Vec<PlacedPin> {
+    let mut table = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = UNMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    table.range_mut((address, [0; 14])..=(address, [u32::MAX; 14]))
+        .map(|(_, item)| {
+            item.seen = item.seen.max(epoch);
+            item.pin.clone()
+        }).collect()
+}
+
+// The pager calls us under its allocator lock. Do not enter the texture
+// table, descriptor locks, or the driver here. A later hand-out at the same
+// address cancels an older notice, even when the allocator reuses it at once.
+// One pending epoch per live address, including while its views are pinned.
+// This index is never held while acquiring PLACED_TEXTURES or calling D3D.
+// A streaming burst cannot displace another address's only unmap notice.
+#[derive(Default)]
+struct UnmapIndex {
+    addresses: std::collections::BTreeMap<u64, u64>,
+    ready: std::collections::VecDeque<u64>,
+}
+
+impl UnmapIndex {
+    fn register(&mut self, address: u64) {
+        self.addresses.entry(address).or_insert(0);
+    }
+
+    fn mark(&mut self, start: u64, end: u64, epoch: u64) {
+        for (&address, pending) in self.addresses.range_mut(start..end) {
+            if *pending == 0 { self.ready.push_back(address); }
+            *pending = epoch;
+        }
+    }
+
+    fn next(&mut self) -> Option<(u64, u64)> {
+        let address = self.ready.pop_front()?;
+        Some((address, self.addresses[&address]))
+    }
+
+    // Only the sweeper removes entries. A new unmap may have arrived
+    // while the sweeper checked the owners with the index unlocked.
+    fn finish(&mut self, address: u64, epoch: u64, remains: bool, retry: bool) {
+        if !remains {
+            self.addresses.remove(&address);
+        } else if retry || self.addresses[&address] != epoch {
+            self.ready.push_back(address);
+        } else {
+            self.addresses.insert(address, 0);
+        }
+    }
+}
+
+static UNMAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNMAP_QUEUE: std::sync::LazyLock<std::sync::Mutex<UnmapIndex>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn unmaps() -> std::sync::MutexGuard<'static, UnmapIndex> {
+    UNMAP_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn placed_unmapped(start: u64, len: u64) {
+    static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len == 0 || !*ENABLE.get_or_init(|| crate::enabled_by_default("LARP_PLACED_UNMAP_EVICT")) { return; }
+    let Some(end) = start.checked_add(len) else { return };
+    let mut pending = unmaps();
+    let epoch = UNMAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    pending.mark(start, end, epoch);
+}
+
+fn unmap_can_remove(epoch: u64, seen: u64, pins: usize, copies: usize) -> bool {
+    seen < epoch && pins == 1 && copies == 1
+}
+
+pub(crate) fn sweep_placed() {
+    use std::sync::Arc;
+    if UNMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) == 0 { return; }
+    let stressed = crate::cardmem::pressure_level() >= 3;
+    let limit = if stressed { 512 } else { 128 };
+    let mut removed = Vec::new();
+    let mut keys = Vec::new();
+    let count = unmaps().ready.len().min(limit * 4);
+    // Rotate past long-lived pins without retrying any address twice per sweep.
+    // Yield the table between small batches for parallel descriptor builds.
+    for offset in (0..count).step_by(64) {
+        let Ok(mut table) = PLACED_TEXTURES.try_lock() else { break };
+        for _ in offset..count.min(offset + 64) {
+            if removed.len() == limit { break; }
+            let Some((address, epoch)) = unmaps().next() else { break };
+            let at = (address, [0; 14])..=(address, [u32::MAX; 14]);
+            let mut retry = false;
+            for (&key, item) in table.range(at.clone()) {
+                if item.seen >= epoch { continue; }
+                let r = resource(item.pin.0 as This);
+                if !fills(&r.desc) || r.host.host_written.load(std::sync::atomic::Ordering::Acquire) { continue; }
+                let copies = match r.host.made.get() {
+                    Some((_, Some(_))) => continue,
+                    Some((host, None)) => Arc::strong_count(host),
+                    None => 1, // Empty entry, with no host texture to protect.
+                };
+                if !unmap_can_remove(epoch, item.seen, Arc::strong_count(&item.pin), copies) {
+                    retry = true;
+                    continue;
+                }
+                if removed.len() + keys.len() == limit { retry = true; break; }
+                keys.push(key);
+            }
+            for key in keys.drain(..) {
+                if let Some(item) = table.remove(&key) { removed.push((address, item.pin)); }
+            }
+            unmaps().finish(address, epoch, table.range(at).next().is_some(), retry);
+        }
+        if removed.len() == limit { break; }
+    }
+    if !removed.is_empty() {
+        for &(address, _) in &removed { object_changed(address); }
+        crate::host::retire(removed);
+    }
+}
+
+#[test]
+fn placed_unmap_protects_reused_addresses_and_live_views() {
+    assert!(unmap_can_remove(5, 4, 1, 1));
+    assert!(!unmap_can_remove(5, 4, 2, 1));
+    assert!(!unmap_can_remove(5, 4, 1, 2));
+    assert!(!unmap_can_remove(5, 5, 1, 1));
+    assert!(!unmap_can_remove(5, 6, 1, 1));
+}
+
+#[test]
+fn placed_unmap_burst_and_long_pins_do_not_lose_evictions() {
+    let mut q = UnmapIndex::default();
+    for a in 0..10001 { q.register(a); }
+    q.mark(0, 10000, 1);
+    q.mark(1, 10000, 2);
+    assert_eq!(q.ready.len(), 10000);
+    for a in 0..10000 {
+        let (addr, epoch) = q.next().unwrap();
+        assert_eq!((addr, epoch), (a, if a == 0 { 1 } else { 2 }));
+        q.finish(addr, epoch, a == 0, a == 0);
+    }
+    for _ in 0..50 {
+        assert_eq!(q.next(), Some((0, 1)));
+        q.finish(0, 1, true, true);
+    }
+    assert_eq!(q.next(), Some((0, 1)));
+    q.mark(0, 1, 3);
+    q.finish(0, 1, true, false);
+    assert_eq!(q.next(), Some((0, 3)));
+    q.finish(0, 3, true, false);
+    assert_eq!(q.next(), None);
+    assert_eq!(q.addresses.len(), 2);
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description), counted only in diagnostics builds.
@@ -3128,7 +3352,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
         return placed_bytes(desc);
     }
     let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = shared_texture_layout(&d).filter(|t| t.planes.len() == 1) else {
         return Some(whole);
     };
     let bytes = t.planes[0].layout.bytes_from(first);
@@ -3156,7 +3380,7 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
-pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<PlacedPin> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
@@ -3179,8 +3403,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    if let Some(r) = map.get_mut(&(address, *desc)) {
+        r.seen = UNMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        return Some(r.pin.clone());
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3200,7 +3425,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
+    let pin = std::sync::Arc::new(PlacedOwner(out as usize));
+    let seen = {
+        let mut pending = unmaps();
+        pending.register(address);
+        UNMAP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    };
+    map.insert((address, *desc), PlacedRecord { pin: pin.clone(), seen });
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host
@@ -3221,7 +3452,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             crate::texevents::object_created(out, Creation::PlacedView);
         }
     }
-    Some(out)
+    Some(pin)
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3442,3 +3673,128 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+// Cache regression tests from skuza-oss/vodka da4549a.
+#[cfg(test)]
+mod texture_layout_tests {
+    use super::*;
+    use texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+    fn rgba() -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3, alignment: 0, width: 128, height: 64, depth_or_array_size: 1,
+            mip_levels: 1, format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
+        }
+    }
+
+    #[test]
+    fn each_layout_input_distinguishes_even_same_shard_entries() {
+        let d = rgba();
+        let key = layout_key(&d).unwrap();
+        for other in [
+            ResourceDesc { dimension: 4, ..d },
+            ResourceDesc { width: 129, ..d },
+            ResourceDesc { height: 65, ..d },
+            ResourceDesc { depth_or_array_size: 2, ..d },
+            ResourceDesc { mip_levels: 2, ..d },
+            ResourceDesc { format: 29, ..d }, // same element size
+            ResourceDesc { sample_count: 2, ..d },
+            ResourceDesc { layout: 0x109, ..d },
+            ResourceDesc { flags: 1, ..d },
+            ResourceDesc { flags: 2, ..d },
+        ] {
+            let other = layout_key(&other).unwrap();
+            assert_ne!(key, other);
+            let shard = RwLock::new(LayoutShard::new());
+            let first = cached_layout(&shard, key).unwrap();
+            let second = cached_layout(&shard, other).unwrap();
+            assert!(!Arc::ptr_eq(&first, &second));
+            assert_eq!(*second, Texture::new(&other).unwrap());
+            assert!(Arc::ptr_eq(&first, &cached_layout(&shard, key).unwrap()));
+        }
+    }
+
+    #[test]
+    fn aliases_share_layout_but_alignment_is_applied_per_allocation() {
+        let d = rgba();
+        let alias = ResourceDesc {
+            sample_count: 0, sample_quality: 7, alignment: MIB_4, layout: 0x105, flags: 7, ..d
+        };
+        assert_eq!(layout_key(&d), layout_key(&alias));
+        assert_eq!(footprint(&alias).unwrap(), AllocationInfo { size: MIB_4, alignment: MIB_4 });
+        assert!(footprint(&d).unwrap().size < MIB_4);
+        assert_eq!(layout_key(&ResourceDesc { mip_levels: 0, ..d }),
+                   layout_key(&ResourceDesc { mip_levels: 8, ..d }));
+        assert_eq!(layout_key(&ResourceDesc { flags: 3, ..d }).unwrap().swizzle, Swizzle::SW_64KB_Z_X);
+        assert_eq!(layout_key(&ResourceDesc { flags: 1, ..d }).unwrap().swizzle, Swizzle::SW_64KB_R_X);
+        assert_eq!(layout_key(&ResourceDesc { dimension: 2, height: 1, flags: 3, ..d }).unwrap().swizzle,
+                   Swizzle::LINEAR);
+        for bad in [
+            ResourceDesc { dimension: BUFFER, ..d },
+            ResourceDesc { width: u64::from(u32::MAX) + 129, ..d },
+            ResourceDesc { layout: 0x205, ..d },
+        ] {
+            assert!(layout_key(&bad).is_none());
+            assert!(texture_layout(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn cached_planes_match_uncached_including_full_chains_and_failures() {
+        let d = rgba();
+        for (dimension, kind, height, depth) in [
+            (2, Dimension::Tex1d, 1, 3),
+            (3, Dimension::Tex2d, 73, 6),
+            (4, Dimension::Tex3d, 33, 256),
+        ] {
+            for format in [28, 45, 71, 98, 118, u32::MAX] {
+                for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle(255)] {
+                    let desc = ResourceDesc {
+                        dimension, height, depth_or_array_size: depth, mip_levels: 0,
+                        format, layout: 0x100 | swizzle.0, ..d
+                    };
+                    let expected = Texture::new(&TextureDesc {
+                        dimension: kind, width: 128, height, depth_or_array: u32::from(depth),
+                        mips: 0, format, samples: 1, swizzle,
+                    }).ok();
+                    assert_eq!(texture_layout(&desc), expected);
+                    assert_eq!(shared_texture_layout(&desc).as_deref(), expected.as_ref());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shard_evicts_one_entry_at_a_time_and_bounds_negative_results() {
+        let shard = RwLock::new(LayoutShard::new());
+        let key = layout_key(&rgba()).unwrap();
+        let held = cached_layout(&shard, key).unwrap();
+        for i in 1..=LAYOUT_WAYS * 3 {
+            let invalid = TextureDesc { format: u32::MAX - i as u32, ..key };
+            assert!(cached_layout(&shard, invalid).is_none());
+            let locked = shard.read().unwrap();
+            assert!(matches!(locked.find(&invalid), Some(None)));
+            assert_eq!(locked.entries.iter().flatten().count(), (i + 1).min(LAYOUT_WAYS));
+            assert_eq!(locked.find(&key).is_some(), i < LAYOUT_WAYS);
+        }
+        let rebuilt = cached_layout(&shard, key).unwrap();
+        assert!(!Arc::ptr_eq(&held, &rebuilt));
+        assert_eq!(held, rebuilt);
+    }
+
+    #[test]
+    fn concurrent_misses_publish_one_layout_per_key() {
+        let shard = RwLock::new(LayoutShard::new());
+        let key = layout_key(&rgba()).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let readers = std::array::from_fn::<_, 4, _>(|_| scope.spawn(|| {
+                start.wait();
+                cached_layout(&shard, key).unwrap()
+            }));
+            let published = readers.map(|r| r.join().unwrap());
+            assert!(published.iter().all(|t| Arc::ptr_eq(t, &published[0])));
+        });
+        assert_eq!(shard.read().unwrap().entries.iter().flatten().count(), 1);
+    }
+}

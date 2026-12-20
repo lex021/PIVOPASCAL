@@ -32,23 +32,68 @@ use crate::dxbc::{Container, FourCC};
 /// translated as compute with `layout`, drawn with the translated pixel
 /// shader `ps` (its [`super::HostShader::dxil`]) if the pipeline has one.
 pub fn mesh_vs(layout: &MeshOut, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    variant(layout, ps, false)
+    variant(layout, ps, false).map(|p| p.0)
 }
 
 /// Specialize the Pascal pass-through stage to the linked pixel shader.
 /// The compute stage and its ABI are identical in both paths.
 pub fn mesh_vs_fast(layout: &MeshOut, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    variant(layout, ps, true).map(|p| p.0)
+}
+
+/// Dwords read by the linked vertex shader, indexed by their original
+/// byte offsets. Index words have a separate, unconditional producer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct MeshReads {
+    pub(super) vertex: u128,
+    pub(super) primitive: u128,
+}
+
+impl MeshReads {
+    pub(super) fn keeps(self, primitive: bool, at: u32) -> bool {
+        let mask = if primitive { self.primitive } else { self.vertex };
+        at >= 512 || mask & (1u128 << (at / 4)) != 0
+    }
+
+    pub fn saves_stores(self, layout: &MeshOut) -> bool {
+        // Decline large or inconsistent layouts instead of truncating a mask.
+        layout.vertex_stride <= 512 && layout.primitive_stride <= 512
+            && self.vertex != 0
+            && (self.vertex.count_ones() * 4 < layout.vertex_stride
+                || self.primitive.count_ones() * 4 < layout.primitive_stride)
+    }
+}
+
+/// Generate the consumer and its read mask together. The producer may use
+/// this mask only if it preserves the entire MeshOut layout.
+pub fn mesh_vs_linked(layout: &MeshOut, ps: Option<&[u8]>) -> Result<(Vec<u8>, MeshReads), ShaderError> {
     variant(layout, ps, true)
 }
 
-fn variant(layout: &MeshOut, ps: Option<&[u8]>, fast: bool) -> Result<Vec<u8>, ShaderError> {
+fn variant(layout: &MeshOut, ps: Option<&[u8]>, fast: bool) -> Result<(Vec<u8>, MeshReads), ShaderError> {
     let vertex = super::signature(&layout.osg1)?;
     let primitive = super::signature(&layout.psg1)?;
     let wanted = match ps {
         Some(ps) => {
             let c = Container::parse(ps)?;
             match c.part(FourCC::ISG1) {
-                Some(part) => super::signature(part.data)?,
+                Some(part) => {
+                    let mut inputs = super::signature(part.data)?;
+                    if fast {
+                        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+                        for (i, input) in inputs.iter_mut().enumerate() {
+                            let at = base + 32 * i;
+                            let declared = part.data[at + 24];
+                            let read = part.data[at + 25];
+                            if declared == (((1u16 << input.cols) - 1) << input.col) as u8
+                                && read & !declared == 0 {
+                                input.usage = read >> input.col;
+                            }
+                        }
+                    }
+                    inputs
+                }
+                None if fast => return Err(ShaderError::Unsupported { offset: 0, what: "missing linked pixel signature" }),
                 None => Vec::new(),
             }
         }
@@ -77,7 +122,7 @@ fn build(
     primitive: &[SigElement],
     ps_inputs: &[SigElement],
     fast: bool,
-) -> Result<Vec<u8>, ShaderError> {
+) -> Result<(Vec<u8>, MeshReads), ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if vertex.len() != layout.vertex_at.len() || primitive.len() != layout.primitive_at.len() {
         return Err(unsupported("a mesh layout that does not match its signatures"));
@@ -196,6 +241,33 @@ fn build(
         sources.push(source);
     }
 
+    // Keep the full VS signature. Only exact, unique user-semantic links
+    // can elide individual components. A zero/unknown usage is conservative.
+    // Corner stand-ins keep their own independent reads of the same words.
+    let live: Vec<u8> = outputs.iter().zip(&sources).map(|(out, source)| {
+        if fast && out.kind == 0 && !out.half && matches!(source, Source::Out { .. }) {
+            let mut row = ps_inputs.iter().filter(|e| e.row == out.row);
+            if let Some(e) = row.next()
+                && row.next().is_none() && e.kind == 0 && !e.half && e.usage != 0
+                && e.col == out.col && e.cols == out.cols && e.comp == out.comp
+                && e.index == out.index && e.name.eq_ignore_ascii_case(&out.name)
+            { return e.usage; }
+        }
+        (1 << out.cols) - 1
+    }).collect();
+    let mut reads = MeshReads { vertex: 0, primitive: 1 };
+    for ((out, source), &used) in outputs.iter().zip(&sources).zip(&live) {
+        let (mask, at) = match *source {
+            Source::Out { primitive: true, at } => (&mut reads.primitive, at),
+            Source::Out { primitive: false, at } | Source::Corner { at: Some(at), .. } => (&mut reads.vertex, at),
+            Source::Weights | Source::Corner { at: None, .. } => continue,
+        };
+        for col in 0..u32::from(out.cols) {
+            if used & (1 << col) == 0 { continue; }
+            *mask |= 1u128.checked_shl(at / 4 + col).unwrap_or(0);
+        }
+    }
+
     let mut s = Shader::new(false);
     let system = |name: &str, kind, row| SigElement {
         name: name.into(),
@@ -294,7 +366,7 @@ fn build(
             _ => None,
         };
         for col in 0..cols {
-            let bits = match *source {
+            let bits = if live[id] & (1 << col) == 0 { zero } else { match *source {
                 Source::Out { primitive, at } => {
                     let at = at + 4 * u32::from(col);
                     if primitive {
@@ -314,7 +386,7 @@ fn build(
                     (Some(at), Some(v)) => dword(&mut s, b, layout.vertex_column(at), v),
                     _ => zero,
                 },
-            };
+            } };
             let bits = if guarded {
                 // Three identical, finite positions (0,0,0,1) and no
                 // uninitialized attributes on the zero-primitive path.
@@ -338,7 +410,7 @@ fn build(
         s.m.terminate(b, Term::Br(export));
     }
     s.m.terminate(export, Term::Ret);
-    Ok(s.finish())
+    Ok((s.finish(), reads))
 }
 
 /// The dword at byte `at` of [`super::SLOT_MESH_IN`], as an i32.

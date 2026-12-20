@@ -87,6 +87,14 @@ pub(crate) fn mover() {
         return;
     }
 
+    // Do not repeatedly scan and promote old spills during recovery.
+    // The sweep still prunes dead weak handles in a long pressured run.
+    if super::pressure_level() >= 3 {
+        if frame % 64 == 0 {
+            SPILLS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| weak.strong_count() > 0);
+        }
+        return;
+    }
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();

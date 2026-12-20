@@ -470,19 +470,25 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
-                float3 pN   = decode_norm8x3(pRaw.z);
-
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                // The fallback still receives every valid layer. Only the reservoir
+                // needs position reconstruction and the two exponential weights.
+                float3 pN = decode_norm8x3(pRaw.z);
+                float ndot = max(0.0f, dot(pN, N));
+                float absDz = abs(pZ - linearZ);
+                float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
+                float w = 0.0f;
+                [branch]
+                if ((ndot > 0.0f) & (wDepth > 0.0f))
+                {
+                    float2 pUV = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
+                    float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+                    float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
+                    float2 dGrid = mad(gridSizeF, pUV, -gridPos);
+                    float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
+                    float pPlaneD = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
+                    float wPlane = exp2(-500000.0f * (pPlaneD * pPlaneD));
+                    w = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                }
 
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
                 if (fbScore > bestFallbackScore)
@@ -500,11 +506,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         risIdx = (int)probeIdx;
                     }
 
-                    uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+                    // Stable tournament. Equal weights keep the lowest slot.
+                    float min01 = min(topWeight.x, topWeight.y);
+                    float min23 = min(topWeight.z, topWeight.w);
+                    float minW = min(min01, min23);
+                    uint minSlot = select(min23 < min01,
+                        select(topWeight.w < topWeight.z, 3u, 2u),
+                        select(topWeight.y < topWeight.x, 1u, 0u));
 
                     float key = exp2(log2(u) / w);
                     if (key > minW)
@@ -594,20 +602,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  shWSum     = 0.0f;
     float3 fallbackSh = 0.0f;
 
+    // Positive weights fill a contiguous prefix (first minimum wins).
+    // Shift in a sentinel and evaluate fallback once only if no weight contributed.
+    int4 frontIds = topIdx;
+    float4 frontWeights = topWeight;
     [loop]
     for (uint k = 0u; k < 5u; ++k)
     {
-        bool isFallback = (k == 4u);
-        int pid = select(k == 0u, topIdx.x,
-                  select(k == 1u, topIdx.y,
-                  select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
-        float pw = select(k == 0u, topWeight.x,
-                   select(k == 1u, topWeight.y,
-                   select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
-        if (active)
+        float pw = frontWeights.x;
+        bool isFallback = !(pw > 0.0f);
+        if (isFallback && shWSum != 0.0f) break;
+        int pid = select(isFallback, selectedProbe, frontIds.x);
+        frontIds = int4(frontIds.yzw, -1);
+        frontWeights = float4(frontWeights.yzw, 0.0f);
+        if (isFallback | (pid != -1))
         {
             float3 rgb = eval_probe_sh(shBuf, shBase, pid, shB);
             if (isFallback)
@@ -621,6 +629,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 shWSum += pw;
             }
         }
+        if (isFallback) break;
     }
 
     uint expBase;
@@ -648,20 +657,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float  transWSum = 0.0f;
         float3 transFb   = 0.0f;
 
+        // Positive weights fill a contiguous prefix (first minimum wins).
+        // Shift in a sentinel and evaluate fallback once only if no weight contributed.
+        int4 backIds = topIdx;
+        float4 backWeights = topWeight;
         [loop]
         for (uint k = 0u; k < 5u; ++k)
         {
-            bool isFb = (k == 4u);
-            int pid = select(k == 0u, topIdx.x,
-                      select(k == 1u, topIdx.y,
-                      select(k == 2u, topIdx.z,
-                      select(k == 3u, topIdx.w, selectedProbe))));
-            float pw = select(k == 0u, topWeight.x,
-                       select(k == 1u, topWeight.y,
-                       select(k == 2u, topWeight.z,
-                       select(k == 3u, topWeight.w, 0.0f))));
-            bool active = select(isFb, transWSum == 0.0f, pw > 0.0f);
-            if (active)
+            float pw = backWeights.x;
+            bool isFb = !(pw > 0.0f);
+            if (isFb && transWSum != 0.0f) break;
+            int pid = select(isFb, selectedProbe, backIds.x);
+            backIds = int4(backIds.yzw, -1);
+            backWeights = float4(backWeights.yzw, 0.0f);
             {
                 float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x));
                 if (isFb)
@@ -674,6 +682,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     transWSum += pw;
                 }
             }
+            if (isFb) break;
         }
 
         float3 transIrr = (transWSum > 0.0f) ? (transAcc / transWSum) : transFb;

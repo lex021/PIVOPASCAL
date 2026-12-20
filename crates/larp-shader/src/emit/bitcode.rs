@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
+pub(super) mod exchanges;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -759,6 +760,91 @@ impl Module {
                     .expect("function pointer type")
             }
         }
+    }
+
+    // Evaluate the primitive and vertex parts in one VS. The two exports
+    // are often on opposite arms of a branch. Preserve that control flow:
+    // never speculate a descriptor read from an inactive arm.
+    pub(super) fn corner_index(&mut self, entry:usize, thread:V, exports:&[(usize,V,Option<V>)],
+                               id:V, mask:u32, limit:u32) -> Option<()> {
+        if entry!=0 || exports.is_empty() || !self.blocks[0].phis.is_empty() {return None;}
+        let V::Inst(_) = thread else {return None};
+        let n=self.blocks.len();
+        let start=self.insts.len();
+        let (order,preds)=self.reachable_graph();
+        if !preds[0].is_empty() || n>512 || start>20000 {return None;}
+        // Preserve the original stage for fetching indices, clone the
+        // attribute stage before inserting the index-selection epilogue.
+        let mut attributes=self.blocks.clone();
+        let mut code=self.insts.clone();
+        let zero=self.i32(0);
+        let mut out=vec![zero;n];
+        let mut joins=Vec::new();
+        let mut exits=Vec::new();
+        let ty=self.type_of(zero);
+        for &b in &order {
+            let mut word=if b==0 {zero} else {
+                if preds[b].is_empty() {return None;}
+                let v=self.phi(b,ty);
+                joins.push((b,v));
+                v
+            };
+            for &(_,value,guard) in exports.iter().filter(|e|e.0==b) {
+                word=if let Some(g)=guard {self.select(b,g,value,word)} else {value};
+            }
+            out[b]=word;
+            if matches!(self.term(b),Some(Term::Ret)) {exits.push((word,b));}
+            self.blocks[b].body.retain(|&i| !matches!(self.insts[i as usize].op,
+                Op::Call(f,_) if self.funcs[f as usize].name.starts_with("dx.op.storeOutput")));
+        }
+        for (b,phi) in joins {
+            self.set_phi(phi,preds[b].iter().map(|&from|(out[from],from)).collect());
+        }
+        if exits.is_empty(){return None;}
+        let entry=self.new_block();
+        for &(_,b) in &exits {self.terminate(b,Term::Br(entry));}
+        let word=self.phi(entry,ty);
+        self.set_phi(word,exits);
+        let vid=id;
+        let (zero,three,ten) = (self.i32(0),self.i32(3),self.i32(10));
+        let (mask,limit) = (self.i32(mask),self.i32(limit));
+        let corner = self.bin(entry,Bin::URem,vid,three);
+        let shift = self.bin(entry,Bin::Mul,corner,ten);
+        let raw = self.bin(entry,Bin::LShr,word,shift);
+        let selected = self.bin(entry,Bin::And,raw,mask);
+        // All three invocations must agree on invalidity. Collapse the
+        // triangle to vertex zero even when just one index is invalid.
+        let mut invalid = self.cmp(entry,pred::SLT,word,zero);
+        for n in [0,10,20] {
+            let shift = self.i32(n);
+            let ix = self.bin(entry,Bin::LShr,word,shift);
+            let ix = self.bin(entry,Bin::And,ix,mask);
+            let past = self.cmp(entry,pred::IUGE,ix,limit);
+            invalid = self.bin(entry,Bin::Or,invalid,past);
+        }
+        let vertex = self.select(entry,invalid,zero,selected);
+        let offset=self.insts.len() as u32;
+        let base=self.blocks.len();
+        let rewrite=|v:&mut V| {
+            if *v==thread { *v=vertex; }
+            else if let V::Inst(i)=v { *i+=offset; }
+        };
+        for inst in &mut code {
+            map_operands(&mut inst.op,rewrite);
+            if let Op::Phi(inc)=&mut inst.op {for (_,b) in inc {*b+=base;}}
+        }
+        for b in &mut attributes {
+            for i in b.phis.iter_mut().chain(&mut b.body) { *i+=offset; }
+            match &mut b.term {
+                Some(Term::Br(to))=>*to+=base,
+                Some(Term::CondBr(v,t,f))=>{rewrite(v);*t+=base;*f+=base;},
+                _=>{}
+            }
+        }
+        self.terminate(entry,Term::Br(base));
+        self.insts.extend(code);
+        self.blocks.extend(attributes);
+        Some(())
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {

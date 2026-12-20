@@ -1460,7 +1460,16 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        // In the world, some sleepers can only serve REQUESTED jobs, others
+        // cannot claim anything until bulk loading resumes. Waking just one
+        // arbitrary sleeper can strand the only queued job indefinitely.
+        let bulk = bulk_building();
+        drop(queue);
+        if bulk {
+            AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -1496,19 +1505,33 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
-fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
+fn gameplay_limits(background: usize, urgent: usize, pressure: bool) -> (usize, usize) {
+    if pressure { (1, urgent.min(2).max(1)) } else { (background, urgent) }
+}
+
+#[test]
+fn compact_pressure_reserves_an_urgent_worker_only_during_pressure() {
+    assert_eq!(gameplay_limits(2, 3, false), (2, 3));
+    assert_eq!(gameplay_limits(2, 3, true), (1, 2));
+    assert_eq!(gameplay_limits(1, 1, true), (1, 1));
+    assert_eq!(gameplay_limits(3, 4, false), (3, 4));
+}
+
+fn next(worker: usize, steady: usize, warm: bool) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
-        if leaves(worker, steady, holding_input()) {
+        if leaves(worker, steady, holding_input()) || (warm && cold_start()) {
             queue.done(worker);
             return None;
         }
         // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let bulk = bulk_building();
+        let (cap, req_cap) = gameplay_limits(cap, req_cap, !bulk && crate::pager::compact_stream_pressure());
+        let popped = if bulk || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -1554,7 +1577,36 @@ fn memory_status() -> Option<MemoryStatusEx> {
     (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem)
 }
 
-/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+// Select once by installed RAM. Available RAM only drives temporary
+// pressure relief, never the machine profile. Unknown => normal limits.
+fn compact_for_kib(installed: Option<u64>) -> bool {
+    installed.is_some_and(|kib| kib != 0 && kib <= (16 << 20))
+}
+
+pub(crate) fn compact_memory() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetPhysicallyInstalledSystemMemory(kib: *mut u64) -> i32;
+        }
+        let mut kib = 0;
+        // SAFETY: valid writable ULONGLONG, read only on success.
+        let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) };
+        compact_for_kib((ok != 0).then_some(kib))
+    })
+}
+
+#[test]
+fn compact_reserve_machine_size() {
+    assert!(compact_for_kib(Some(16 << 20)));
+    assert!(compact_for_kib(Some(12 << 20)));
+    for kib in [None, Some(0), Some((16 << 20) + 1), Some(24 << 20), Some(32 << 20), Some(64 << 20)] {
+        assert!(!compact_for_kib(kib));
+    }
+}
+
+/// Physical memory visible to Windows, rounded down to GiB.
 fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
@@ -1588,7 +1640,7 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// How many workers make pipelines: returns `(steady, while_held)`.
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> (usize, usize) {
+fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
@@ -1608,7 +1660,8 @@ fn worker_count() -> (usize, usize) {
         None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
     };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
-    (workers, while_held)
+    let ceiling = if asked.is_some() || compact_memory() { while_held } else { logical.clamp(2, 24) };
+    (workers, while_held, ceiling)
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -1952,61 +2005,143 @@ fn sync_driver_compiler_priority(bulk: bool) {
     }
 }
 
+// Warm-start policy adapted from skuza-oss/vodka da4549a. The manifest
+// and worker initialization may complete in either order. Never spawn
+// under the queue lock, or after a failed base launch.
+#[derive(Clone, Copy)]
+struct WarmPlan { steady: usize, base: usize, ceiling: usize }
+
+#[derive(Default)]
+struct WarmStart { loaded: bool, plan: Option<WarmPlan>, claimed: bool }
+
+impl WarmStart {
+    fn claim(&mut self) -> Option<WarmPlan> {
+        if !self.loaded || self.claimed { return None; }
+        let plan = self.plan?;
+        self.claimed = true;
+        Some(plan)
+    }
+}
+
+static WARM_START: Mutex<WarmStart> = Mutex::new(WarmStart { loaded: false, plan: None, claimed: false });
+
+// Synchronize with the predicate in next() so idle warm workers can retire.
+pub(super) fn wake_cold_start() {
+    drop(QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+    AVAILABLE.notify_all();
+}
+
+fn cold_start() -> bool { super::blobs::cold_start() }
+
+fn warm_target(plan: WarmPlan, headroom: Option<(u64,u64)>, holding: bool, cold: bool) -> usize {
+    let Some((commit, physical)) = headroom else { return plan.base };
+    if cold || !holding { return plan.base; }
+    let reserve = (3 << 30) + plan.base as u64 * (3 << 29);
+    let extra = commit.min(physical).saturating_sub(reserve) >> 29;
+    (plan.base + extra as usize).min(plan.ceiling).max(plan.base)
+}
+
+pub(super) fn warm_manifest_loaded() { warm_start(None); }
+
+fn warm_start(pool: Option<WarmPlan>) {
+    let plan = {
+        let mut state = WARM_START.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pool { state.plan = Some(p); } else { state.loaded = true; }
+        let Some(plan) = state.claim() else { return };
+        plan
+    };
+    let target = warm_target(plan, avail_memory_headroom(), holding_input(), cold_start());
+    for i in plan.base..target {
+        if !holding_input() || cold_start() || !spawn_pipeline_worker(i, plan.steady, true) { break; }
+    }
+}
+
+#[test]
+fn warm_start_limits_and_order() {
+    let p = WarmPlan { steady: 8, base: 8, ceiling: 16 };
+    for first in [true,false] {
+        let mut state = WarmStart::default();
+        if first { state.loaded = true; } else { state.plan = Some(p); }
+        assert!(state.claim().is_none());
+        state.plan = Some(p);
+        state.loaded = true;
+        assert!(state.claim().is_some());
+        assert!(state.claim().is_none());
+    }
+    let room = Some((24 << 30, 20 << 30));
+    assert_eq!(warm_target(p, room, true, false), 16);
+    assert_eq!(warm_target(p, Some((16 << 30, 20 << 30)), true, false), 10);
+    assert_eq!(warm_target(p, Some((24 << 30, 3 << 30)), true, false), 8);
+    assert_eq!(warm_target(p, room, false, false), 8);
+    assert_eq!(warm_target(p, room, true, true), 8);
+    assert_eq!(warm_target(p, None, true, false), 8);
+}
+
+fn spawn_pipeline_worker(i: usize, steady: usize, warm: bool) -> bool {
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("larp-pipelines-{i}"))
+        .spawn(move || {
+            disable_worker_power_throttling();
+            // Its blobs wait for room in the writers' queue; a
+            // title thread's do not (`super::blobs::queue`).
+            super::blobs::waits_for_room();
+            let mut current_bulk = None;
+            sync_worker_priority(bulk_building(), &mut current_bulk);
+            loop {
+                if leaves(i, steady, holding_input()) || (warm && cold_start()) {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                let bulk = bulk_building();
+                sync_worker_priority(bulk, &mut current_bulk);
+                if !bulk {
+                    sync_driver_compiler_priority(false);
+                } else {
+                    wait_for_commit_headroom(i);
+                }
+                let asked = Instant::now();
+                let Some(p) = next(i, steady, warm) else {
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                };
+                let began = Instant::now();
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                {
+                    let _owner = p.donation.owner();
+                    p.make();
+                }
+                BUSY.fetch_sub(1, Ordering::Relaxed);
+                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                finished();
+            }
+        });
+    if let Err(e) = spawned {
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
+        tracing::warn!(error = %e, "host pipeline workers: one not started");
+        return false;
+    }
+    true
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
-        let (steady, while_held) = worker_count();
-        for i in 0..while_held {
-            let spawned = std::thread::Builder::new()
-                .name(format!("larp-pipelines-{i}"))
-                .spawn(move || {
-                    disable_worker_power_throttling();
-                    // Its blobs wait for room in the writers' queue; a
-                    // title thread's do not (`super::blobs::queue`).
-                    super::blobs::waits_for_room();
-                    let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
-                    loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
-                        if !bulk {
-                            sync_driver_compiler_priority(false);
-                        } else {
-                            wait_for_commit_headroom(i);
-                        }
-                        let asked = Instant::now();
-                        let Some(p) = next(i, steady) else {
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        };
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            let _owner = p.donation.owner();
-                            p.make();
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
-            }
+        let (steady, base, ceiling) = worker_count();
+        // Keep indices contiguous after a failed spawn. Worker 0 must
+        // always exist if any worker is reported as running.
+        let mut started = 0;
+        for _ in 0..base {
+            if spawn_pipeline_worker(started, steady, false) { started += 1; }
         }
-        running
+        if started == base && ceiling > base {
+            warm_start(Some(WarmPlan { steady, base, ceiling }));
+        }
+        started != 0
     })
 }
 

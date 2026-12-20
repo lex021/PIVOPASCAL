@@ -394,6 +394,12 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     use larp_hle::dlss;
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+    if std::env::var("LARP_NATIVE_1080").as_deref() == Ok("1") {
+        anyhow::ensure!(!dlss::wanted() && std::env::var("LARP_RESOLUTION").as_deref() == Ok("1920x1080"),
+            "Native test requires upscaling off and 1920x1080 output");
+        crate::hooks::native_1080(image.base(), mode.as_ref().context("missing native hooks")?)
+            .map_err(anyhow::Error::msg)?;
+    }
     if !dlss::wanted() {
         if let Some(mode) = mode {
             crate::hooks::upscaler_fallback(image.base(), &mode);

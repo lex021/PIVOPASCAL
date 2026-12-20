@@ -52,7 +52,10 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 31] = [
+    "LARP_MESH_SCOPED_HEADERS",
+    "LARP_ALIAS_PACK_TAILS",
+    "LARP_PLACED_UNMAP_EVICT",
     "LARP_MESH_CHAIN_WINDOWS",
     "LARP_HEAP_SCATTER_PAIRED",
     "LARP_PRELOAD",
@@ -208,6 +211,7 @@ pub(crate) fn load() {
     }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
+        if mode == Mode::On { super::make::warm_manifest_loaded(); }
         tracing::info!(
             entries = count,
             ?mode,

@@ -86,6 +86,7 @@ mod detile_gpu;
 mod drivercache;
 mod mesh_fallback;
 mod mesh_headers;
+mod corner;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

@@ -816,11 +816,24 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let interval = if crate::cardmem::pressure_level() >= 3 { 500 } else { 1000 };
+    if now < last + interval
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        return;
+    }
+    // Only the lightweight reclaimers accelerate. Preserve the cadence
+    // of accounting, shader-cache work and expensive full sweeps.
+    crate::heaps::trim_idle_card_spare();
+    crate::ownedslab::sweep();
+    crate::resource::sweep_placed();
+    crate::shadow::trim_cold_card();
+    trim_memory20_spare(now);
+    static FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let full = FULL.load(Ordering::Relaxed);
+    if now < full + 1000 || FULL.compare_exchange(full, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
     crate::pipeline::save_lists_soon();
@@ -830,9 +843,6 @@ fn sweep() {
     crate::detile_gpu::trim_idle();
     crate::shadow::let_go_idle();
     crate::heaps::second();
-    crate::heaps::trim_idle_card_spare();
-    crate::ownedslab::sweep();
-    trim_memory20_spare(now);
     crate::cardmem::sample_memory(now);
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -3082,7 +3092,7 @@ fn trim_memory20_spare(now: u64) {
     let mut freed = Vec::new();
     let mut pool = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let cooldown = now.saturating_sub(pool.last_miss) < 5000;
-    let window = match pressure { 2.. => 1000, 1 => 5000, _ => 15000 };
+    let window = match pressure { 4.. => 250, 3 => 500, 2 => 1000, 1 => 5000, _ => 15000 };
     let age = if cooldown {2*window} else {window};
     for i in (0..pool.kept.len()).rev() {
         if now.saturating_sub(pool.kept[i].2) < age {continue}
@@ -3484,7 +3494,7 @@ impl HeapScatter {
                 })
             }
         };
-        let paired = cfg!(feature = "quiet") && larp_shader::emit::host_nvidia()
+        let paired = cfg!(feature = "game-paths") && larp_shader::emit::host_nvidia()
             && larp_shader::emit::host_max_wave() == 32
             && std::env::var("LARP_HEAP_SCATTER_PAIRED").as_deref() != Ok("0");
         let made = if paired {
@@ -5437,7 +5447,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
+    // writes. Arbitrary host writes abort planning.
     struct Item {
         list: usize,
         step_idx: usize,
@@ -5448,7 +5458,18 @@ fn plan_card_order(runs: &[&HostList]) {
         src: usize,
         shadow_ptr: usize,
     }
-    let mut items: Vec<Item> = Vec::new();
+    // Reuse storage between submits, never command addresses or resource owners.
+    thread_local! {
+        static ITEMS: std::cell::RefCell<Vec<Item>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let recycle = |mut v: Vec<Item>| {
+        if v.capacity() <= 16384 {
+            v.clear();
+            ITEMS.with(|slot| slot.replace(v));
+        }
+    };
+    let mut items = ITEMS.with(|slot| slot.take());
+    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for (i, list) in runs.iter().enumerate() {
         for (step_idx, step) in list.deferred().copies.iter().enumerate() {
             let at = step as *const Step as usize;
@@ -5462,34 +5483,29 @@ fn plan_card_order(runs: &[&HostList]) {
                 src,
                 shadow_ptr,
             };
-            items.push(match step {
+            let entry = match step {
                 &Step::Copy(dst, src, len, _) => item(0, dst, len, src, 0),
                 &Step::Fill(dst, src, len, _) => item(1, src, len, dst, 0),
                 Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                // An arbitrary host write invalidates the entire plan.
+                Step::Run(_) => {
+                    recycle(items);
+                    return;
+                }
                 Step::Host(_) => continue,
-            });
+            };
+            if entry.kind == 4 && entry.shadow_ptr != 0 {
+                gpu_writes.entry(entry.shadow_ptr).or_default().push((i, entry.from, entry.to));
+            }
+            items.push(entry);
         }
-    }
-    // The ranges each copy's shaders write in this submission (`GpuWrite`
-    // steps), by copy, as (list, from, to): asked for each fill and each
-    // refresh below, where a search of all the steps cost 1.9% of the
-    // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
-    for t in items.iter().filter(|t| t.kind == 4 && t.shadow_ptr != 0) {
-        gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
     }
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
@@ -5504,7 +5520,10 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan = PLANNED.with(|slot| slot.take());
+    if plan.capacity() > 16384 {
+        plan = std::collections::HashMap::new();
+    }
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -5688,6 +5707,7 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
+    recycle(items);
     PLANNED.with(|p| *p.borrow_mut() = plan);
 }
 
@@ -10517,7 +10537,7 @@ impl Host {
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
         if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
+            lists.reserve(2 * runs.len()); // reserve is relative to length after clear
         }
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
@@ -11659,10 +11679,21 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    // Adapted from Vodka 0.8.1. Only a detached clean spare can skip clear.
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if spare && self.repeat.load(Ordering::Relaxed) == 0
+            && self.dirty.load(Ordering::Relaxed) == 0 && self.released()
+        {
+            self._alive.used();
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12849,7 +12880,7 @@ impl HostList {
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
             // The clamp still needs its budget. Only the diagnostic readback can go.
-            if cfg!(feature = "quiet") && let Some(local) = card {
+            if cfg!(feature = "game-paths") && let Some(local) = card {
                 drop(deferred);
                 self.zero_card_budget(local);
                 // SAFETY: the list owns the live buffer.
@@ -12863,7 +12894,7 @@ impl HostList {
             // the list's end copied them here): taken, then zeroed.
             deferred.copies.push(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
-                if cfg!(feature = "quiet") {
+                if cfg!(feature = "game-paths") {
                     // Mapped fallback: clear the budget before every submission.
                     for k in 0..10 {
                         words.add(k).write_volatile(0);
@@ -12959,7 +12990,7 @@ impl HostList {
             return;
         };
         self.note_gpu_work();
-        if cfg!(feature = "quiet") {
+        if cfg!(feature = "game-paths") {
             // Keep the end state for the next recording without copying statistics to the CPU.
             // SAFETY: the open list owns this buffer, in UAV state since zero_card_budget.
             unsafe {
@@ -13975,6 +14006,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    let _driver_wait = crate::reflex::driver_wait();
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
         cardwait::wait(event, what, || {
@@ -15180,7 +15212,7 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
-                presented(p.swap_chain.Present(sync_interval, flags));
+                presented(crate::reflex::dxgi_present(|| p.swap_chain.Present(sync_interval, flags)));
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -15854,6 +15886,23 @@ impl Host {
                 return None;
             }
         };
+        // The small destination is rewritten every frame. Prioritise its
+        // actual heap, never a placed buffer or one of its typed aliases.
+        if pool == Pool::FedHeap && heap_scatter_on()
+            && std::env::var("LARP_FED_HEAP_PRIORITY").as_deref() == Ok("1")
+        {
+            let result = (|| -> windows::core::Result<()> {
+                let device = self.device.cast::<ID3D12Device1>()?;
+                let objects = [Some(heap.cast::<ID3D12Pageable>()?)];
+                let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+                // SAFETY: the two arrays describe one live heap on this device.
+                unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }
+            })();
+            match result {
+                Ok(()) => tracing::info!(size, "fed graphics heap: high residency priority requested"),
+                Err(error) => tracing::warn!(%error, "fed graphics heap: keeping default priority"),
+            }
+        }
         crate::hostmem::heap(pool, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);

@@ -1006,6 +1006,18 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            // Only native compute. Mesh fallback stores positions shared by
+            // different passes and must never receive this transformation.
+            if cfg!(feature = "compute-algebra") && fast_fp && super::host_nvidia()
+                && self.threads.is_some() && self.mesh.is_none() && self.mesh_compute.is_none()
+                && super::shader_opt() & super::FAST_MUL_LEGACY != 0
+                && passes & super::bitcode::opt::DEAD != 0
+            {
+                self.m.reduce_product_guards();
+                if super::host_uses_wave32() && super::host_max_wave() == 32 {
+                    self.m.schedule_lighting_reads();
+                }
+            }
             let used = self.m.usage();
             if self.pixel && !self.quad_masked && !used.discard && !used.uav_writes && !used.rovs
                 && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))

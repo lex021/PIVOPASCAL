@@ -60,6 +60,9 @@ unsafe extern "C" {
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
+    fn larp_d3d12ma_sparse_stats(
+        pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64,
+    ) -> i32;
     fn larp_d3d12ma_relocate(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -261,7 +264,7 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
 /// most `most_milli` thousandths of their size, those that hold least first
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
 /// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64, u64, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
@@ -269,7 +272,16 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     // numbers; the out pointers are ours.
     unsafe { larp_d3d12ma_sparse(allocator.raw, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
     heaps.truncate(count as usize);
-    Some((heaps, free))
+    if free == 0 || heaps.is_empty() { return None; }
+    // Same thread, same snapshot. Count only pools with both a movable
+    // source and a denser destination. Dedicated textures and targets
+    // must not be subtracted from the space in those pools.
+    let (mut pooled, mut taken, mut page, mut unused) = (0, 0, 0, 0);
+    // SAFETY: four live outputs; no revisions requested from the shim.
+    if unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, &mut unused, 0) } == 0 {
+        return None;
+    }
+    Some((heaps, free, pooled, taken))
 }
 
 /// A texture like `old` (its description, in the copy-destination state),
@@ -314,7 +326,9 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     compaction_wanted_with(heaps, taken, block, card_over, || {
-        crate::cardmem::figures().is_some_and(|f| f.over_budget())
+        crate::cardmem::figures().is_some_and(|f| {
+            f.budget != 0 && f.budget.saturating_sub(f.used) < (192 << 20)
+        })
     })
 }
 
@@ -344,11 +358,6 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
-}
-
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
@@ -356,7 +365,7 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
         larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
-    Some([count, pooled, all, taken])
+    Some([count, pooled, all])
 }
 
 #[cfg(test)]
@@ -520,6 +529,29 @@ mod tests {
             assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
 
             drop(texture);
+            assert_eq!(taken(), 0);
+
+            // One 75% full heap and one 25% full heap of the same pool,
+            // plus a dedicated allocation larger than both. The latter
+            // must not hide a valid compaction source.
+            let allocate = |width: u32| {
+                let d = D3D12_RESOURCE_DESC { Width: u64::from(width), Height: width, ..desc };
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                let mut out = std::ptr::null_mut();
+                larp_d3d12ma_texture(heaps, device.as_raw(), &d, D3D12_RESOURCE_STATE_COMMON.0, 1,
+                    &mut out, &mut bytes, &mut how, &mut saved).ok().unwrap();
+                ID3D12Resource::from_raw(out)
+            };
+            let mut pieces: Vec<_> = (0..5).map(|_| allocate(1024)).collect();
+            drop(pieces.remove(0));
+            let dedicated = allocate(4096);
+            larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 4, &mut count, &mut free);
+            assert_eq!((count, free), (1, 4 << 20));
+            let (mut pooled, mut used, mut page, mut rev) = (0, 0, 0, 0);
+            assert_ne!(larp_d3d12ma_sparse_stats(&mut pooled, &mut used, &mut page, &mut rev, 1), 0);
+            assert_eq!((pooled, used), (32 << 20, 16 << 20));
+            assert!(taken() > pooled);
+            drop((dedicated, pieces));
             assert_eq!(taken(), 0);
         }
     }

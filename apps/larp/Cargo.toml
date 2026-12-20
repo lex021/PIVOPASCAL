@@ -34,6 +34,11 @@ windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 [features]
 # Release build for uninstrumented play, without logging or the performance HUD.
 quiet = ["larp-gpu/quiet"]
+# Keep the quiet build's render path but enable release logging and GPU timestamps.
+profile-game = ["larp-gpu/game-paths"]
+hot6 = ["larp-shader/hot6"]
+compute-batch = ["hot6", "larp-shader/compute-batch"]
+compute-algebra = ["compute-batch", "larp-shader/compute-algebra"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

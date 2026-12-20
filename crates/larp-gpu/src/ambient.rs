@@ -1242,16 +1242,25 @@ void soften_hits(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float4 avg = cells[CELLS], recent = cells[MEAN_META + 2];
     if (min(avg.a,recent.a) <= 0 || !finite3(avg.rgb) || !finite3(recent.rgb)) return;
-    float room = max(dot(avg.rgb, LUMA),dot(recent.rgb, LUMA));
-    if (room >= 0.55 || room <= 0) return;
+    // A window can dominate the arithmetic mean. Use the darker estimate
+    // for the knee, but fade out as the current frame opens to daylight.
+    float current = dot(recent.rgb, LUMA);
+    float room = min(dot(avg.rgb, LUMA), current);
+    if (room <= 0 || current >= 0.75 || room >= 0.55) return;
     float3 rgb = hits[at.xy];
     float y = dot(rgb, LUMA);
-    float knee = max(0.16, 8.0 * room);
+    // Compress only the bright tail of matched screen-space reflections.
+    // Avoid a blue/red threshold: neutral fabric can reflect a warm window.
+    float knee = max(0.08, 3.0 * room);
     if (y <= knee || !finite3(rgb)) return;
+    float low = min(rgb.r, min(rgb.g, rgb.b));
+    float high = max(rgb.r, max(rgb.g, rgb.b));
+    float neutral = smoothstep(0.35, 0.75, low / max(high, 0.001));
     float cool = smoothstep(0.80, 1.05, rgb.b / max(rgb.r, 0.001));
-    float weight = cool * (1.0 - smoothstep(0.12, 0.55, room));
+    float weight = max(neutral, cool) * (1.0 - smoothstep(0.12, 0.55, room))
+                 * (1.0 - smoothstep(0.45, 0.75, current));
     float excess = y - knee;
-    float soft = knee + excess * knee / (knee + excess);
+    float soft = knee + (excess / (knee + 2.0 * excess)) * knee;
     hits[at.xy] = rgb * lerp(1.0, soft / y, weight);
 }
 #endif
@@ -2135,8 +2144,11 @@ pub(crate) fn soften_hits(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, s
         l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
-    static FIRST: std::sync::Once = std::sync::Once::new();
-    FIRST.call_once(|| println!("Ambient: matching SSR highlights recorded {size:?}"));
+    #[cfg(not(feature = "quiet"))]
+    {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| println!("Ambient: matching SSR highlights recorded {size:?}"));
+    }
     true
 }
 
@@ -2322,7 +2334,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    #[cfg(not(feature = "quiet"))]
     static FIRST: [std::sync::Once; 5] = [const { std::sync::Once::new() }; 5];
+    #[cfg(not(feature = "quiet"))]
     FIRST[role as usize].call_once(|| println!("Ambient: {role:?} recorded {}x{}", views.size[0], views.size[1]));
     true
 }

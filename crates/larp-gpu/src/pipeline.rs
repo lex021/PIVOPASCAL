@@ -73,13 +73,17 @@ pub(crate) struct Shader {
     /// The hybrid mesh path's index generator and vertex program ([`hybrid_wanted`]). The
     /// original translation remains available if either PSO fails or a pixel shader needs corners.
     hybrid: OnceLock<Option<Box<MeshPair>>>,
+    corner: OnceLock<Option<Arc<Shader>>>,
     /// Optional index-only translation, never stored as the general mesh shader.
     depth_indices: OnceLock<Option<Arc<Shader>>>,
+    // Allocated only for a shader with a live-column specialization.
+    linked: OnceLock<Box<LinkedProducers>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
 }
 
 type MeshPair = (Arc<Shader>, Arc<Shader>, larp_shader::emit::MeshOut);
+type LinkedProducers = Mutex<HashMap<larp_shader::emit::MeshReads, Arc<OnceLock<Option<Arc<Shader>>>>>>;
 
 /// Whether the hybrid mesh path runs, by `LARP_MESH_VS_MODE` (its value; `None` when unset): on
 /// unless `0`, `off`, `false` or `no` (any case). It only matters on a host whose mesh programs run
@@ -143,7 +147,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 hybrid: OnceLock::new(),
+                corner: OnceLock::new(),
                 depth_indices: OnceLock::new(),
+                linked: OnceLock::new(),
                 quad: OnceLock::new(),
             })
         })
@@ -214,7 +220,10 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let promote = matches!(self.stage, "compute" | "pixel")
+                    && !crate::shader_replace::has(&self.hash, self.stage)
+                    && self.ambient.is_none() && table_promotion_enabled();
+                let mut done = translate(&self.container, false, spill_cell, promote);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -346,7 +355,7 @@ impl Shader {
 
     /// Pure translation of the console container without `shader_replace`,
     /// used only as a fallback if D3D12 refuses a pipeline built with a
-    /// replaced shader (e.g. an incompatible third-party shader pack).
+    /// replacement or a promoted descriptor bundle.
     #[inline(always)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
         if let Some(t) = self.unreplaced.get() {
@@ -364,7 +373,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, spill_cell, false);
             drop(zone);
             match done {
                 Ok(t) => Some(t),
@@ -422,7 +431,9 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            corner: OnceLock::new(),
             depth_indices: OnceLock::new(),
+            linked: OnceLock::new(),
             quad: OnceLock::from(None),
         })
     }
@@ -435,6 +446,40 @@ impl Shader {
                 return None;
             }
             Some(self.hybrid_stage(full, "compute", "depth_indices", cs))
+        }).clone()
+    }
+
+    fn linked_producer(&self, full: &Translated, reads: larp_shader::emit::MeshReads) -> Option<Arc<Shader>> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if full.replaced || full.stores || full.stores_by_address || full.stores_images
+            || !reads.saves_stores(full.host.mesh_out.as_ref()?)
+            || !*ENABLED.get_or_init(|| crate::enabled_by_default("LARP_MESH_LIVE_STORES"))
+        {
+            return None;
+        }
+        let entries = self.linked.get_or_init(Default::default);
+        let variant = {
+            let mut by_mask = entries.lock().unwrap_or_else(|e| e.into_inner());
+            if by_mask.len() >= 4 { by_mask.get(&reads)?.clone() }
+            else { by_mask.entry(reads).or_default().clone() }
+        };
+        // Pipeline workers can translate different masks in parallel. No
+        // dynamic work or descriptor changes on the submission thread.
+        variant.get_or_init(|| {
+            let cs = larp_shader::emit::linked_mesh_producer(
+                &self.container, reads, crate::mesh_fallback::single_write(), &full.host,
+            )?;
+            let label = format!("linked.{}", blake3::hash(&cs.dxil).to_hex());
+            Some(self.hybrid_stage(full, "compute", &label, cs))
+        }).clone()
+    }
+
+    fn corner_stage(&self) -> Option<Arc<Shader>> {
+        self.corner.get_or_init(|| {
+            let full = self.translated()?;
+            if full.replaced || full.stores || full.stores_images || full.stores_by_address { return None; }
+            let vs = larp_shader::emit::corner_vertex(&self.container)?;
+            Some(self.hybrid_stage(full, "vertex", "corner_v1", vs))
         }).clone()
     }
 
@@ -480,23 +525,23 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            corner: OnceLock::new(),
             depth_indices: OnceLock::new(),
+            linked: OnceLock::new(),
             quad: OnceLock::from(None),
         });
         let ps_dxil = ps.and_then(Shader::translated).map(|t| &t.host.dxil[..]);
-        let translate = if fast {
-            if ps.is_some() && ps_dxil.is_none() {
-                return None;
-            }
-            larp_shader::emit::mesh_vs_fast
+        let (cs, dxil) = if fast {
+            if ps.is_some() && ps_dxil.is_none() { return None; }
+            let (dxil, reads) = larp_shader::emit::mesh_vs_linked(&layout, ps_dxil).ok()?;
+            (self.linked_producer(t, reads).unwrap_or(cs), dxil)
         } else {
-            larp_shader::emit::mesh_vs
-        };
-        let dxil = match translate(&layout, ps_dxil) {
-            Ok(dxil) => dxil,
-            Err(e) => {
-                tracing::warn!(error = %e, shader = %self.hash, "mesh fallback: no pass-through vertex shader for a mesh program");
-                return None;
+            match larp_shader::emit::mesh_vs(&layout, ps_dxil) {
+                Ok(dxil) => (cs, dxil),
+                Err(e) => {
+                    tracing::warn!(error = %e, shader = %self.hash, "mesh fallback: no pass-through vertex shader for a mesh program");
+                    return None;
+                }
             }
         };
         let host = larp_shader::emit::HostShader {
@@ -535,7 +580,9 @@ impl Shader {
             })),
             unreplaced: OnceLock::from(None),
             hybrid: OnceLock::new(),
+            corner: OnceLock::new(),
             depth_indices: OnceLock::new(),
+            linked: OnceLock::new(),
             quad: OnceLock::from(None),
         });
         Some((cs, vs, layout))
@@ -573,7 +620,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, None, false);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -684,7 +731,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         hybrid: OnceLock::new(),
+        corner: OnceLock::new(),
         depth_indices: OnceLock::new(),
+        linked: OnceLock::new(),
         quad: OnceLock::new(),
     }))
 }
@@ -712,10 +761,19 @@ fn untranslated(
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
+pub(crate) fn table_promotion_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(
+        std::env::var("LARP_PROMOTE_BINDINGS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false"
+    ))
+}
+
 fn translate(
     container: &[u8],
     quad_masked: bool,
     builder_spilled: Option<&OnceLock<bool>>,
+    promote: bool,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -734,6 +792,8 @@ fn translate(
         && larp_shader::emit::mesh_as_compute() && crate::mesh_fallback::single_write()
     {
         crate::shader_cache::mesh_single_write(container)?
+    } else if promote {
+        crate::shader_cache::promoted_shader(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -947,7 +1007,40 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+// Submit20: verified together on Pascal in the daylight bedroom scene.
+// These three BVH passes assume populated ray structures. Keep Ambient
+// Specular and every other lighting pass intact, even with no launcher.
+fn skip_indirect_pass(stage: &str, hash: &str, cull: bool) -> bool {
+    !cull && stage == "compute" && matches!(hash,
+        "f22a76fcb967ee59" | // ScreenProbes_TraceRays
+        "b58eb3ca6ee46427" | // IrradianceCache_GatherVBuffer
+        "f607780aa8e502d0"   // IrradianceCache_ShadowTrace
+    )
+}
+
+#[test]
+fn pascal_indirect_skip_is_scoped() {
+    for hash in ["f22a76fcb967ee59", "b58eb3ca6ee46427", "f607780aa8e502d0"] {
+        assert!(skip_indirect_pass("compute", hash, false));
+        assert!(!skip_indirect_pass("pixel", hash, false));
+        assert!(!skip_indirect_pass("compute", hash, true));
+    }
+    for hash in ["559d9f0184e15fe3", "130d3d04172e5456", "4be59685cba35bdf"] {
+        assert!(!skip_indirect_pass("compute", hash, false));
+    }
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    // Restore only explicitly selected Bed Fix defaults. The separate
+    // LARP_SKIP_PIPELINES list still has final say for manual exclusions.
+    static RESTORED: OnceLock<Vec<String>> = OnceLock::new();
+    if let [cs] = shaders && skip_indirect_pass(cs.stage, &cs.hash, cs.cull)
+        && !RESTORED.get_or_init(|| {
+            parse_skip_hashes(&std::env::var("LARP_RESTORE_INDIRECT").unwrap_or_default())
+        }).contains(&cs.hash)
+    {
+        return Some(&cs.hash);
+    }
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
@@ -1246,7 +1339,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
-pub(crate) use make::avail_memory_headroom;
+pub(crate) use make::{avail_memory_headroom, compact_memory};
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations

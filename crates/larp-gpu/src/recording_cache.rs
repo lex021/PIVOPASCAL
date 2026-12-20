@@ -295,6 +295,9 @@ fn transient_hits_require_records_layout_scope_and_generation() {
         1,
         &records
     ));
+    b.entries[0] ^= 1 << crate::tablefill::CLASS_SHIFT;
+    assert!(!c.restore(&mut b, scope, counts, 5, 1, &records));
+    b.entries[0] = 0;
     assert!(c.restore(&mut b, scope, counts, 5, 1, &records));
     assert_eq!(b.words, [45]);
     c.clear();

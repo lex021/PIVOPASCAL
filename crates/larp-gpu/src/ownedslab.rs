@@ -549,7 +549,14 @@ pub(crate) fn sweep() {
         return;
     }
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.used > f.target() {
+    // On compact systems release idle copy slabs before a small local
+    // budget overrun spills more allocations into scarce system RAM.
+    // A long frame must not keep an idle slab alive for 60 more frames.
+    let (ms, frames) = if crate::cardmem::pressure_level() >= 3 && f.used >= f.target() {
+        (500, 2)
+    } else if crate::pager::compact_stream_pressure() && f.used >= f.target() {
+        (750, 12)
+    } else if f.used > f.target() {
         (2_000, 60)
     } else if crate::cardmem::tight_budget() {
         (10_000, 300)
@@ -611,11 +618,24 @@ fn place_owned<H: Clone>(
     allocate(slabs, size, kind, allow, make)
 }
 
+// A denied slab would fall back to many committed buffers. Keep pooling
+// but reduce the tail of partially occupied heaps while under pressure.
+fn new_slab_capacity(tight: bool, pressure: u32) -> u64 {
+    if tight && pressure >= 3 { 2 << 20 } else { reuse_capacity(tight) }
+}
+
+#[test]
+fn pressure_caps_new_slabs_without_shrinking_live_slots() {
+    assert_eq!(new_slab_capacity(true, 0), 4 << 20);
+    assert_eq!(new_slab_capacity(false, 4), 8 << 20);
+    assert_eq!(new_slab_capacity(true, 4), 2 * LARGEST);
+}
+
 fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
     let tight = crate::cardmem::tight_budget();
     let slot = REUSE_SLABS.allocate(
-        pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
+        pool, size, new_slab_capacity(tight, crate::cardmem::pressure_level()), !matches!(ZERO_SOURCE.get(), Some(None)),
         |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
         |cap| make(false, cap),
     )?;

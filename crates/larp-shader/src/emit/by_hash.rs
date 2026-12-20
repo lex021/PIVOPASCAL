@@ -589,6 +589,24 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // Different feature sets can share the same source digest. Never reuse
+    // a wave64 translation with the wrong inter-wave synchronization.
+    if cfg!(feature = "compute-batch")
+        && super::host_nvidia()
+        && super::host_uses_wave32()
+        && program.as_ref().is_some_and(|p| p.stage == super::HwStage::Cs && p.wave64)
+    {
+        f.u64(13);
+        f.u64(1);
+        any = true;
+    }
+    if cfg!(feature = "compute-algebra") && super::host_nvidia()
+        && program.as_ref().is_some_and(|p| p.stage == super::HwStage::Cs)
+    {
+        f.u64(14);
+        f.u64(1);
+        any = true;
+    }
     // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {
@@ -810,6 +828,8 @@ pub(crate) enum OptProfile {
     LoopOnlyDesc,
     /// `LoopOnlyDesc` + `wide_shifted_loads`.
     LoopOnlyDescWide,
+    /// Full cross-block reuse, wide immutable reads, short-lived cheap address arithmetic.
+    RematWide,
 }
 
 impl OptProfile {
@@ -836,6 +856,7 @@ impl OptProfile {
             Self::AggressiveSinkRematWide => 18,
             Self::LoopOnlyDesc => 19,
             Self::LoopOnlyDescWide => 20,
+            Self::RematWide => 21,
         }
     }
 
@@ -870,6 +891,7 @@ impl OptProfile {
             }
             "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
             "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            "rematwide" | "remat_wide" => Some(Self::RematWide),
             _ => None,
         }
     }

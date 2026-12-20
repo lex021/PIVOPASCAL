@@ -23,6 +23,10 @@ windows = { workspace = true, optional = true, features = [
 ] }
 
 [features]
+# Native 1080p experiment, scoped to six per-program cache keys.
+hot6 = []
+compute-batch = []
+compute-algebra = ["compute-batch"]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).

@@ -268,12 +268,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     if (reprojInBounds)
     {
         Texture2D<float4> prevDepthTex = ResourceDescriptorHeap[min(tab1_032.x, NULL_VIEW_SLOT)];
-        Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
         float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
-        float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
-        float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
 
         // Reproject current position through previous view-projection to gauge parallax speed.
@@ -324,8 +321,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
-        if (normalRejParam > 0.0f)
+        // Invalid taps always have zero reprojection weight.
+        [branch]
+        if ((normalRejParam > 0.0f) & any(tapValid))
         {
+            Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
+            float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
+            float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
             float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
             float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
             float4 nz = 1.0f - abs(ex) - abs(ey);
@@ -339,7 +341,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float normalMotionScale = normalRejParam * normalMotionTerm;
             float4 nConf = select(tapValid, saturate(100.0f * ((0.00999999978f - normalMotionScale) + ndot)), 0.0f);
             float maxNConf = max(max(nConf.x, nConf.y), max(nConf.z, nConf.w));
-            accNormalConf = select((surfaceClass - 1u) < 2u, maxNConf, select(any(tapValid), 1.0f, 0.0f));
+            accNormalConf = select((surfaceClass - 1u) < 2u, maxNConf, 1.0f);
         }
 
         float2 f = frac(prevPixF);

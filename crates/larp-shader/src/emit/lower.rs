@@ -790,7 +790,7 @@ impl UniformJoins {
 /// The hybrid mesh path's translations ([`super::hybrid_mesh`]). Leave the regular mesh
 /// translation intact, including when a worker retries a failed hybrid PSO.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MeshPass { Full, FullSingle, Vertex, Indices, SingleWrite, DepthIndices(u32) }
+pub(super) enum MeshPass { Full, FullSingle, Vertex, Corner, Indices, SingleWrite, DepthIndices(u32) }
 
 impl MeshPass {
     fn single_write(self) -> bool {
@@ -802,6 +802,22 @@ thread_local! {
     static MESH_PASS: std::cell::Cell<MeshPass> = const { std::cell::Cell::new(MeshPass::Full) };
 }
 
+thread_local! {
+    static MESH_READS: std::cell::Cell<Option<super::MeshReads>> = const { std::cell::Cell::new(None) };
+}
+
+/// Only for a locally linked compute/vertex pair. Never affect the standard
+/// translation cache or the separate hybrid index generator.
+pub(super) fn with_mesh_reads<T>(reads: super::MeshReads, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<super::MeshReads>);
+    impl Drop for Restore {
+        fn drop(&mut self) { MESH_READS.set(self.0); }
+    }
+    let _restore = Restore(MESH_READS.replace(Some(reads)));
+    f()
+}
+
+pub(super) fn is_corner() -> bool { MESH_PASS.get() == MeshPass::Corner }
 pub(super) fn with_mesh_pass<T>(pass: MeshPass, f: impl FnOnce() -> T) -> T {
     struct Restore(MeshPass);
     impl Drop for Restore {
@@ -929,7 +945,45 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_pass(parts)
 }
 
+thread_local! {
+    static PROMOTE_TABLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only callers that supply the extra root words opt into this ABI.
+pub fn with_promoted_tables<R>(run: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { PROMOTE_TABLES.set(self.0); }
+    }
+    let _restore = Restore(PROMOTE_TABLES.replace(true));
+    run()
+}
+
 fn lower_pass(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let promote = PROMOTE_TABLES.get() && matches!(parts.native.stage, HwStage::Cs | HwStage::Ps);
+    if promote && let Ok(l) = lower_tables(parts, true) {
+        let added = l.user_data.iter().filter(|u| matches!(u.root,
+            RootType::Other(super::USER_TABLE_SRV | super::USER_TABLE_UAV))).count() as u32;
+        // Bound all root views conservatively at two DWORDs. Pixel stages
+        // share a signature, so they may only fill existing alignment padding.
+        let end = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
+        let views = (l.root_cbvs.len() + l.root_srvs.len() + l.root_uavs.len()) as u32;
+        if added == 0 || (parts.native.stage == HwStage::Cs && end.next_multiple_of(4) + 2 * views <= 64)
+            || (parts.native.stage == HwStage::Ps && end <= 32 && end.next_multiple_of(4) ==
+                l.user_data.iter().filter(|u| !matches!(u.root, RootType::Other(_)))
+                    .map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4))
+        {
+            return Ok(l);
+        }
+    }
+    lower_tables(parts, false)
+}
+
+fn lower_tables(parts: &Parts, promote: bool) -> Result<Lowered, ShaderError> {
+    if MESH_PASS.get() == MeshPass::Corner &&
+        !matches!(&parts.native.io, StageIo::Ms(ms) if ms.max_primitives <= ms.threads) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "corner requires independent lanes" });
+    }
     if matches!(MESH_PASS.get(), MeshPass::DepthIndices(_))
         && (LANE_PAIRS.get() || !single_primitive_export(parts))
     {
@@ -952,7 +1006,9 @@ fn lower_pass(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
+        let mut lower = Lower::new(parts, &shared, &bad, &ask, &together, &wavewise);
+        lower.promote_tables = promote;
+        match lower.run() {
             Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
                 meshcounts::settled(parts, &l);
                 return Ok(l);
@@ -1271,6 +1327,7 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    promote_tables: bool,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -1328,6 +1385,7 @@ struct Lower<'a> {
     /// [`super::SLOT_MESH_OUT`] slot (made in the entry block).
     mesh_base: Option<V>,
     index_store_block: Option<usize>,
+    corner_words: Vec<(usize,V,Option<V>)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -1345,6 +1403,7 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    exchange_batch: super::bitcode::exchanges::Batch,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -3699,6 +3758,7 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_batch = super::bitcode::exchanges::Batch::default();
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -3873,6 +3933,13 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
+            if cfg!(feature = "compute-batch") && host_nvidia() && host_uses_wave32()
+                && x.native.wave64 && !own_barriers
+                && let Some((slot, false, _)) = &exchange
+                && group > 32 && group <= 1024 && !LANE_PAIRS.get()
+            {
+                exchange_batch.reserve(*slot, group, &mut s.lds_dwords);
+            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
@@ -3901,7 +3968,8 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
-            s.mesh_vs = MESH_PASS.get() == MeshPass::Vertex;
+            s.mesh_vs = matches!(MESH_PASS.get(), MeshPass::Vertex | MeshPass::Corner);
+
             s.mesh_index_only = matches!(MESH_PASS.get(), MeshPass::Indices | MeshPass::SingleWrite | MeshPass::DepthIndices(_));
             if s.mesh_index_only {
                 let mut layout = super::shader::MeshOut::new(ms.max_vertices, ms.max_primitives, &[], &[]);
@@ -4016,6 +4084,7 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            promote_tables: false,
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -4075,6 +4144,7 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
+            exchange_batch,
             clane: None,
             pair: None,
             halves,
@@ -4082,6 +4152,7 @@ impl<'a> Lower<'a> {
             flat: None,
             mesh_base: None,
             index_store_block: None,
+            corner_words: Vec::new(),
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -4880,6 +4951,15 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "an exit can bypass the primitive store"));
         }
+        if MESH_PASS.get() == MeshPass::Corner {
+            let why = || unsupported(0, "unsupported corner index");
+            if LANE_PAIRS.get() { return Err(why()); }
+            let Val::I32(id) = self.input(Input::VertexId) else { return Err(why()) };
+            let limit = self.s.mesh.ok_or_else(why)?.max_vertices.min(self.s.threads.ok_or_else(why)?[0]);
+            self.s.m.corner_index(self.s.entry,self.flat.ok_or_else(why)?,&self.corner_words,
+                id,super::corner_index_mask(),limit).ok_or_else(||unsupported(0,"corner slice"))?;
+        }
+        self.exchange_batch.finish(&mut self.s.m, self.s.entry);
         let mesh_shape = self.mesh_shape_now();
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
@@ -6798,6 +6878,7 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        self.exchange_batch.leader(first, old, base, k32, zero);
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -6877,15 +6958,26 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        // The entry ballot of a complete wave is already known on both halves.
+        if at == self.s.entry && self.exchange_batch.full_ballot(&self.s.m, mine) {
+            let all = self.s.m.i32(u32::MAX);
+            return (all, all);
+        }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
+        let extra = self.exchange_batch.begin(&self.s.m, at, mine);
+        let pair = if extra == 0 { pair } else {
+            let extra = self.s.m.i32(extra);
+            self.s.m.bin(at, Bin::Add, pair, extra)
+        };
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
+        self.exchange_batch.stored(&self.s.m, at);
         self.group_sync(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
@@ -6895,6 +6987,7 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
         self.group_sync(at);
+        self.exchange_batch.end(&mut self.s.m, at, lo, hi);
         (lo, hi)
     }
 
@@ -8044,7 +8137,9 @@ impl<'a> Lower<'a> {
             Val::I32(v) => v,
             _ => unreachable!(),
         };
-        let max = self.s.mesh.map_or(1, |m| m.max_vertices);
+        let max = self.s.mesh.map_or(1, |m| if MESH_PASS.get() == MeshPass::Corner {
+            m.max_primitives * 3
+        } else { m.max_vertices });
         let max = self.s.m.i32(max);
         self.s.m.bin(self.s.entry, Bin::UDiv, id, max)
     }
@@ -8057,6 +8152,12 @@ impl<'a> Lower<'a> {
             Val::I32(v) => v,
             _ => unreachable!(),
         };
+        if MESH_PASS.get() == MeshPass::Corner {
+            let three = self.s.m.i32(3);
+            let n = self.s.m.i32(self.s.mesh.map_or(1, |m| m.max_primitives));
+            let triangle = self.s.m.bin(self.s.entry,Bin::UDiv,id,three);
+            return self.s.m.bin(self.s.entry,Bin::URem,triangle,n);
+        }
         let max = self.s.mesh.map_or(1, |m| m.max_vertices);
         let max = self.s.m.i32(max);
         self.s.m.bin(self.s.entry, Bin::URem, id, max)
@@ -11564,6 +11665,32 @@ impl<'a> Lower<'a> {
             && k_val & 31 == 0
             && k_val < 0x1000_0000
         {
+            // The tracked absolute table offset includes any constant base
+            // adjustment. Never infer a slot from the instruction offset alone.
+            if self.promote_tables
+                && let Some(byte) = a.offset.checked_add(u32::from(first) * 4)
+                && byte % 32 == 0
+            {
+                let rp = self.x.native.layout[a.param];
+                if let Some(u) = self.x.native.used.iter().find(|u|
+                    u.root == RootType::Table && u.user_data == rp.user_data && u.slot == rp.slot
+                    && u.table_offset_dwords == byte / 4
+                    && matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+                {
+                    let kind = if u.kind == ResourceType::Srv { super::USER_TABLE_SRV } else { super::USER_TABLE_UAV };
+                    let root = RootType::Other(kind);
+                    let entry = byte / 32;
+                    let known = self.user_reads.values().any(|v| v.root == root && v.slot == rp.slot && v.dword == entry);
+                    let first_free = self.x.native.layout.iter().map(|e| u32::from(e.user_data) + e.sgprs)
+                        .max().unwrap_or(0).saturating_sub(self.user_first());
+                    let limit = if self.x.native.stage == HwStage::Ps {
+                        self.s.user_data.next_multiple_of(4).min(32)
+                    } else { 32 };
+                    if known || (first_free..limit).any(|i| !self.user_reads.contains_key(&i)) {
+                        return Ok(self.host_word(root, rp.slot, entry));
+                    }
+                }
+            }
             let five = self.s.m.i32(5);
             let two = self.s.m.i32(2);
             let base_idx = self.s.m.bin(c, Bin::LShr, addr, five);
@@ -16010,7 +16137,7 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
-            if self.s.mesh_vs { return Ok(()); }
+            if self.s.mesh_vs && MESH_PASS.get() != MeshPass::Corner { return Ok(()); }
             return self.emit_indices(e, guard);
         }
         let param_row = |usage: Usage, row: u8| match usage {
@@ -16225,6 +16352,15 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            // Keep the signature and its usage masks intact. Only omit
+            // stores to columns absent from the actual consumer. This does
+            // not touch emit_indices, group counts or game resource stores.
+            if mesh && let Some(layout) = self.s.mesh_compute.as_ref()
+                && let Some(reads) = MESH_READS.get()
+            {
+                let base = if primitive { layout.primitive_at[id] } else { layout.vertex_at[id] };
+                if !reads.keeps(primitive, base + 4 * u32::from(col)) { continue; }
+            }
             let placed = self.s.mesh_compute.as_ref().filter(|_| mesh).map(|layout| {
                 let dword = 4 * u32::from(col);
                 if primitive {
@@ -16302,6 +16438,10 @@ impl<'a> Lower<'a> {
             _ => guard,
         };
         let z = self.s.m.i32(0);
+        if MESH_PASS.get() == MeshPass::Corner {
+            self.corner_words.push((self.cur,x,guard));
+            return Ok(());
+        }
         let single = MESH_PASS.get().single_write();
         // Inactive export: packed zero, or [base; 3] for indexed draws.
         let (x, guard) = if single {
@@ -17517,6 +17657,25 @@ mod int_image_load_tests {
     }
 
     fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        image_program(load, body).dxil
+    }
+
+    #[test]
+    fn promoted_table_indices_in_dxil() {
+        let emit = || image_program(image_load_2d(5, 1, 16, 1), &[]);
+        let original = emit();
+        let direct = super::with_promoted_tables(emit);
+        for (slot, kind) in [(1, crate::emit::USER_TABLE_UAV), (2, crate::emit::USER_TABLE_SRV)] {
+            assert_eq!(direct.user_data.iter().filter(|u| u.slot == slot && u.dword == 0
+                && u.root == crate::RootType::Other(kind)).count(), 1, "{:?}", direct.user_data);
+        }
+        assert!(original.root_srvs.contains(&crate::emit::SLOT_TABLES));
+        assert!(!direct.root_srvs.contains(&crate::emit::SLOT_TABLES));
+        assert_ne!(original.dxil, direct.dxil);
+        assert!(emit().root_srvs.contains(&crate::emit::SLOT_TABLES));
+    }
+
+    fn image_program(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -17607,7 +17766,7 @@ mod int_image_load_tests {
             mesh_compute: false,
         })
         .expect("lower");
-        lowered.dxil
+        lowered
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {

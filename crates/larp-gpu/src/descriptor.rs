@@ -1331,7 +1331,11 @@ const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
+
+
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
@@ -1345,7 +1349,12 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 impl Drop for Writing {
     fn drop(&mut self) {
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            crate::fence::wake_address(self.0.as_ptr().cast());
+        }
     }
 }
 
@@ -1354,34 +1363,68 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
+    begin_write(handle).0
+}
+
+#[inline]
+fn begin_write(handle: u64) -> (Writing, u64) {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    stripe.fetch_add(1, Ordering::Relaxed);
+    let before = stripe.fetch_add(1, Ordering::Relaxed);
     // The count is seen before any of the record's words.
     fence(Ordering::Release);
-    Writing(stripe)
+    (Writing(stripe), before)
 }
+
+// Usually the writer finishes in a handful of instructions. If it was
+// descheduled, boosted translation threads spinning on its stripe can
+// keep it off the CPU for an entire scheduling quantum. Register only
+// against the exact state observed. A change before parking makes the
+// address comparison fail. The outer loop validates the record again.
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if expected != observed
+        && stripe.compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: aligned live u64 values for the duration of the wait.
+    unsafe {
+        crate::fence::wait_on_address(stripe.as_ptr().cast(), std::ptr::from_ref(&expected).cast(), 8, 1);
+    }
+}
+
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention: keeps fast cache-miss retries without burning
+/// SMT sibling cores on <=16T CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_striped(handle, || read_words::<N>(handle))
+}
+
+/// Keep the guest's aligned load width separate from the retry protocol.
+/// Tests can exercise the same protocol with concurrently updated Rust atomics.
+#[inline]
+fn read_striped<W>(handle: u64, mut read: impl FnMut() -> W) -> W {
     use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins: u32 = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before & (STRIPE_DONE - 1) == 0 {
-            let words = read_words::<N>(handle);
-            // The words are read before the stripe is read again. On x86-64 TSO
-            // loads are already ordered with respect to later loads, so a compiler
-            // fence suffices without emitting an extra barrier; other architectures
-            // use an acquire fence.
-            #[cfg(target_arch = "x86_64")]
-            std::sync::atomic::compiler_fence(Ordering::Acquire);
-            #[cfg(not(target_arch = "x86_64"))]
+        if before & STRIPE_WRITERS == 0 {
+            let words = read();
+            // Pair with writing's release fence before checking the stripe.
+            // On x86-64 this acquire fence compiles to a compiler barrier.
             std::sync::atomic::fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
                 #[cfg(feature = "diagnostics")]
@@ -1390,12 +1433,20 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
+        } else if spins >= READ_RECORD_SPINS {
+            wait_for_writer(stripe, before);
+            spins = 0;
         }
+        spins += 1;
         #[cfg(feature = "diagnostics")]
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -2291,67 +2342,123 @@ pub(crate) fn host_gpu_handle(
     Some(host.gpu_handle(index))
 }
 
+use std::mem::MaybeUninit;
+#[inline(always)]
+fn read_words_4u64(handle: u64) -> [u64; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if handle & 15 == 0 {
+        let p = handle as *const core::arch::x86_64::__m128i;
+        // SAFETY: the caller supplied a live 32-byte slot. Both halves are
+        // aligned, and the two arrays have identical size and bit validity.
+        return unsafe { std::mem::transmute([p.read_volatile(), p.add(1).read_volatile()]) };
+    }
+    // SAFETY: same layout and validity. read_words handles byte alignment.
+    unsafe { std::mem::transmute(read_words::<8>(handle)) }
+}
+
+/// Snapshot live view slots in entry order. The caller verifies the masked
+/// indices against the heap extent before batching (as for `record_words`).
+#[inline]
+#[cfg(test)]
 pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: u32, out: &mut [[u64; 4]]) {
-    assert_eq!(entries.len(), out.len());
+    table_batch(table, entries, index_mask, out, std::convert::identity);
+}
+
+/// Same contract as read_records_table_batch. Every output is initialized
+/// on normal return, including missing slots and striped retries.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn read_records_table_batch_uninit(
+    table: u64, entries: &[u32], index_mask: u32, out: &mut [MaybeUninit<[u64; 4]>],
+) {
+    table_batch(table, entries, index_mask, out, MaybeUninit::new);
+}
+
+#[inline]
+fn table_batch<O>(
+    table: u64, entries: &[u32], index_mask: u32, out: &mut [O], pack: impl Fn([u64; 4]) -> O,
+) {
     if table == 0 {
-        out.fill([0; 4]);
+        assert_eq!(entries.len(), out.len());
+        out.fill_with(|| pack([0; 4]));
         return;
     }
     read_records_batch(
         entries,
         out,
         |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
-        read_words::<8>,
+        read_words_4u64,
+        pack,
     );
 }
 
 /// Nonzero handles must name live 32-byte view slots. Use zero for entries
 /// outside the heap, which have no record.
 #[inline]
+#[cfg(test)]
 pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
-    assert_eq!(handles.len(), out.len());
-    read_records_batch(handles, out, |&handle| handle, read_words::<8>);
+    read_records_batch(handles, out, |&handle| handle, read_words_4u64, std::convert::identity);
+}
+
+/// Same contract as `read_records_handles`, writing directly into uninitialized
+/// output slots so callers avoid redundant zero-fill before the batch read.
+#[inline]
+pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [MaybeUninit<[u64; 4]>]) {
+    read_records_batch(handles, out, |&handle| handle, read_words_4u64, MaybeUninit::new);
 }
 
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
 #[inline]
-fn read_records_batch<T>(
+fn read_records_batch<T, O>(
     entries: &[T],
-    out: &mut [[u64; 4]],
+    out: &mut [O],
     handle_of: impl Fn(&T) -> u64,
-    mut read: impl FnMut(u64) -> [u32; 8],
+    mut read: impl FnMut(u64) -> [u64; 4],
+    pack: impl Fn([u64; 4]) -> O,
 ) {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
-    debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    assert_eq!(entries.len(), out.len());
+    if entries.len() == 1 {
+        let handle = handle_of(&entries[0]);
+        out[0] = if handle == 0 || handle > u64::MAX - 31 {
+            pack([0; 4])
+        } else {
+            pack(read_striped(handle, || read(handle)))
+        };
+        return;
+    }
+    let mut pending: [MaybeUninit<(*const AtomicU64, u64)>; CHUNK] = [const { MaybeUninit::uninit() }; CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
-            let counter = stripe(handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
-        }
-        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
-                *words = [0; 4];
-            } else if before & (STRIPE_DONE - 1) == 0 {
-                // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                slot.write((std::ptr::null(), 0));
+                *words = pack([0; 4]);
+                continue;
+            }
+            let counter = stripe(handle);
+            let before = counter.load(Ordering::Acquire);
+            slot.write((std::ptr::from_ref(counter), before));
+            if before & STRIPE_WRITERS == 0 {
+                *words = pack(read(handle));
             }
         }
-        // Pair with writing()'s release fence before validating every counter.
         std::sync::atomic::fence(Ordering::Acquire);
-        for (&(handle, counter, before), words) in batch.iter().zip(out) {
-            if (before & (STRIPE_DONE - 1) != 0 || counter.load(Ordering::Relaxed) != before)
-                && handle != 0
-                && handle <= u64::MAX - 31
-            {
-                // Reuse the single-record reader's spin, yield and park policy.
-                // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_record::<8>(handle)) };
+        for ((slot, entry), words) in batch.iter().zip(entries).zip(out.iter_mut()) {
+            // SAFETY: the loop above initialized every element in `batch`.
+            let (counter, before) = unsafe { slot.assume_init() };
+            if !counter.is_null() {
+                // SAFETY: non-null counter always stores a `'static` stripe pointer.
+                let counter = unsafe { &*counter };
+                if before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before {
+                    // Includes every valid slot skipped for an active writer.
+                    let handle = handle_of(entry);
+                    *words = pack(read_striped(handle, || read(handle)));
+                }
             }
         }
     }
@@ -2369,6 +2476,51 @@ fn batch_matches_single_across_chunks() {
     for (&entry,&record) in entries.iter().zip(&results) {
         assert_eq!(record,record_words(address+32*u64::from(entry & 0xff)));
     }
+    let mut batch = [MaybeUninit::uninit(); 67];
+    for (keys, slots) in entries.chunks(32).zip(batch.chunks_mut(32)) {
+        read_records_table_batch_uninit(address, keys, 0xff, slots);
+    }
+    // SAFETY: all chunks, including the three remaining slots, were filled.
+    assert_eq!(batch.map(|slot| unsafe { slot.assume_init() }).as_slice(), results.as_slice());
+    let mut invalid = [MaybeUninit::uninit(); 3];
+    read_records_handles_uninit(&[0, u64::MAX, address], &mut invalid);
+    assert_eq!(invalid.map(|slot| unsafe { slot.assume_init() }), [[0;4], [0;4], table[0]]);
     read_records_handles(&[0,u64::MAX,address],&mut results[..3]);
     assert_eq!(&results[..3],&[[0;4],[0;4],table[0]]);
+}
+
+#[test]
+fn descriptor_readers_wait_for_the_last_writer_and_resume_together() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let slot = [VIEW_TAG, 17, 23, 1, 2, 3, 4, 5];
+    let handle = slot.as_ptr() as u64;
+    let a = writing(handle);
+    let b = writing(handle);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..6)
+            .map(|_| scope.spawn(move || read_record::<8>(handle)))
+            .collect();
+        let until = Instant::now() + Duration::from_secs(5);
+        let word = stripe(handle);
+        while word.load(Ordering::Acquire) & STRIPE_PARKED == 0 && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let parked = word.load(Ordering::Acquire) & STRIPE_PARKED != 0;
+        drop(a);
+        let still_blocked = readers.iter().all(|r| !r.is_finished());
+        drop(b);
+        assert!(parked && still_blocked);
+        for reader in readers {
+            assert_eq!(reader.join().unwrap(), slot);
+        }
+    });
+}
+
+#[test]
+fn completion_before_registration_does_not_leave_a_waiter() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let word = AtomicU64::new(STRIPE_DONE);
+    wait_for_writer(&word, 1);
+    assert_eq!(word.load(Ordering::Acquire), STRIPE_DONE);
 }

@@ -1,8 +1,8 @@
-# PIVOPASCAL v0.6.0 · Corner FPS
+# PIVOPASCAL v0.7.0 · VRAM Guard
 
 **Submit20-23 · Windows x64 · GeForce GTX 10 (Pascal)**
 
-[Скачать ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip) · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.6.0/PIVOPASCAL-v0.6.0-Windows-x64.zip.sha256) · [Исходники](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0)
+[Скачать ZIP](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.0/PIVOPASCAL-v0.7.0-Windows-x64.zip) · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.0/PIVOPASCAL-v0.7.0-Windows-x64.zip.sha256) · [Исходники](https://github.com/lex021/PIVOPASCAL/tree/v0.7.0)
 
 Для запуска нужны процессор с поддержкой x86-64-v3 и собственные файлы версии игры для Xbox Series. В архив входят лаунчер, библиотеки и шейдеры. Игру и озвучку нужно установить отдельно.
 
@@ -16,13 +16,15 @@
 
 ## Что изменилось
 
-- Corner пропускает предварительное заполнение индексного буфера, когда шейдер сам записывает все нужные индексы. В совместимых проходах глубины и теней индексы уплотняются на GPU.
-- Повторное использование временных буферов требует меньше переходов между состояниями. Heap Scatter может обработать два независимых диапазона в одной группе потоков.
-- В сборке Quiet отключены подробное логирование и профилирование. Все каскады теней сохранены по умолчанию. Экспериментальный режим `LARP_SKIP_SHADOW_MESH=far` может сильно ухудшить дальние тени.
+- На GTX 1070 Ti с 8 ГиБ VRAM при бюджете около 7 ГиБ Corner использует 12 окон по 32 МиБ. Когда окна заканчиваются, движок отправляет накопленные команды и продолжает обработку геометрии.
+- Очистка повторно проверяет освобождённые текстуры, пока их удерживают дескрипторы или команды GPU. Повторное использование адреса отменяет устаревший запрос.
+- При нехватке видеопамяти движок освобождает неиспользуемые копии буферов и уплотняет текстуры. При расчёте свободного места учитываются только подходящие кучи памяти.
+- Включены обновлённые шейдеры освещения. Для уменьшения пересветов в помещениях отключён ScreenProbes. Оба прохода IrradianceCache остаются включёнными.
+- В обычном режиме подробное логирование и профилирование отключены. Настройки F10 сохраняются между запусками.
 
-**Производительность.** Устойчивый прирост FPS относительно Turbo пока не подтверждён. Для сравнения используйте одну сцену после прогрева кэша, одинаковые настройки и выключенную генерацию кадров. [Подробнее о проверке Corner](https://github.com/lex021/PIVOPASCAL/blob/v0.6.0/docs/corner-pascal.md).
+**Проверка.** На GTX 1070 Ti во время теста прежняя резкая просадка FPS не повторилась. Стабильность на длительных сеансах и прирост FPS на других конфигурациях пока не подтверждены.
 
-**Известная проблема.** Примерно через два часа игры возможно резкое снижение FPS. Причина пока не подтверждена.
+**Известная проблема.** В одном игровом сеансе произошёл вылет DirectX 12 с кодом `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`). Причина пока неизвестна. При повторении сохраните `data/7952987A/crashes.log` и укажите сцену, видеокарту и версию драйвера.
 
 ## Варианты запуска
 
@@ -43,8 +45,8 @@ Ambient Specular основан на работе [cgz12345](https://github.com/
 
 ## Quick start
 
-Extract **PIVOPASCAL-v0.6.0-Windows-x64.zip** to a new writable folder. With the game closed, back up your previous `data` folder. Copy `data/7952987A/saves` and optionally `settings.ini` from the same profile to the new location. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches.
+Extract **PIVOPASCAL-v0.7.0-Windows-x64.zip** to a new writable folder. With the game closed, back up your previous `data` folder. Copy `data/7952987A/saves` and optionally `settings.ini` from the same profile to the new location. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches.
 
-Press **F9** to cycle through compact, detailed and hidden statistics. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG for one session. The first XeSS launch downloads and verifies the Intel SDK. Frame generation can introduce visual artifacts. A sustained FPS improvement over Turbo has yet to be verified. Frame rate may drop after about two hours of play.
+Press **F9** to cycle through compact, detailed and hidden statistics. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG for one session. The first XeSS launch downloads and verifies the Intel SDK. Frame generation can introduce visual artifacts. VRAM Guard limits persistent geometry buffers on 8 GiB cards and reclaims unused GPU memory under pressure. One GTX 1070 Ti session ended with DXGI_ERROR_DEVICE_HUNG (0x887A0006). Long-session stability remains under investigation.
 
-Built on [vodka-gtx10](https://github.com/CrazzyScorpion/vodka-gtx10/tree/aae0a7d6ac622f2ab58e1dfe39f9834720f67f79), [Vodka](https://github.com/skuza-oss/vodka) and [LARP](https://github.com/larpcity/larp). [Corresponding source](https://github.com/lex021/PIVOPASCAL/tree/v0.6.0). See LICENSE and the bundled third-party notices.
+Built on [vodka-gtx10](https://github.com/CrazzyScorpion/vodka-gtx10/tree/aae0a7d6ac622f2ab58e1dfe39f9834720f67f79), [Vodka](https://github.com/skuza-oss/vodka) and [LARP](https://github.com/larpcity/larp). [Corresponding source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.0). See LICENSE and the bundled third-party notices.

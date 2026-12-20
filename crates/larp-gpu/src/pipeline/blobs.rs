@@ -611,6 +611,11 @@ static COUNTS: Counts = Counts {
 };
 
 /// Blobs the host refused at creation, by result code.
+// Stop speculative workers as soon as the ninth cold creation begins.
+// Only consulted during startup. No per-frame samples or timers.
+static COLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(super) fn cold_start() -> bool { COLD.load(Relaxed) > 8 }
+
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
@@ -690,6 +695,9 @@ pub(crate) fn pipeline(
             ("its blob damaged".to_owned(), true)
         }
     };
+    if !cold_start() && super::make::holding_input() && COLD.fetch_add(1, Relaxed) == 8 {
+        super::make::wake_cold_start();
+    }
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);

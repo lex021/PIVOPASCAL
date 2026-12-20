@@ -138,8 +138,15 @@ pub use lower::{
     set_host_barycentrics, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
 };
 pub use bary_gs::{bary_gs, needs_bary_gs};
-pub use mesh_vs::{mesh_vs, mesh_vs_fast};
+pub use mesh_vs::{MeshReads, mesh_vs, mesh_vs_fast, mesh_vs_linked};
 pub use rect::{rect_bary_gs, rect_list_gs};
+/// Static SRV/UAV indices sent in the same root-constant block as user data.
+/// The slot is the source table and dword is the entry number (not byte offset).
+pub const USER_TABLE_SRV: u32 = 0x10b;
+pub const USER_TABLE_UAV: u32 = 0x10c;
+
+pub use lower::with_promoted_tables;
+
 pub use shader::{MESH_OUT_BYTES, MESH_OUT_HEADER, MeshOut, SLOT_MESH_IN, SLOT_MESH_OUT};
 
 /// A host without barycentrics (`D3D12-BARYCENTRICS-FALLBACK`): the pixel
@@ -460,6 +467,20 @@ pub fn translate_mesh_single_write(container: &[u8]) -> Result<HostShader, Shade
     lower::with_mesh_pass(lower::MeshPass::FullSingle, || translate(container))
 }
 
+/// Translate a matching producer with a private export mask. All driver
+/// bindings, signatures and strides must match the ordinary shader.
+pub fn linked_mesh_producer(container: &[u8], reads: MeshReads, single: bool, full: &HostShader) -> Option<HostShader> {
+    if !reads.saves_stores(full.mesh_out.as_ref()?) { return None; }
+    let mut result = lower::with_mesh_reads(reads, || {
+        if single { translate_mesh_single_write(container) } else { translate(container) }
+    }).ok()?;
+    if result.dxil == full.dxil { return None; }
+    let code = std::mem::replace(&mut result.dxil, full.dxil.clone());
+    if &result != full { return None; }
+    result.dxil = code;
+    Some(result)
+}
+
 /// Optional index producer for batched indirect depth draws. Always used
 /// with the same vertex shader and mesh binding plan as the hybrid pair.
 pub fn hybrid_depth_indices(container: &[u8], backed: u32) -> Result<HostShader, ShaderError> {
@@ -768,6 +789,7 @@ fn emit_forms(
     }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
+    if lower::is_corner() { return original.map(|(shader,_)|shader); }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -1564,4 +1586,11 @@ fn translator_facts() -> &'static TranslatorFlags {
         loop_exit: std::env::var("LARP_LOOP_EXIT").as_deref() == Ok("1"),
         uniform_first_lane: std::env::var("LARP_UNIFORM_FIRST_LANE").as_deref() == Ok("1"),
     })
+}
+
+pub fn corner_vertex(container: &[u8]) -> Option<HostShader> {
+    let mut vs = lower::with_mesh_pass(lower::MeshPass::Corner, || translate(container)).inspect_err(|e| if std::env::var_os("LARP_CORNER_DEBUG").is_some(){eprintln!("corner: {e:?}")}).ok()?;
+    if vs.stage != HwStage::Ms || vs.mesh_out.is_some() || !vs.root_uavs.is_empty() { return None; }
+    vs.stage = HwStage::Vs;
+    Some(vs)
 }

@@ -310,6 +310,22 @@ pub(crate) fn low_ram() -> bool {
 
 // Adapted from JamesCicada's #1675. The arena and upload reserve share
 // one sample and stay lean until both commit and physical RAM recover.
+fn reserve_pressure(previous: bool, headroom: Option<(u64, u64)>, compact: bool) -> bool {
+    let reserve = if compact { 1 << 30 } else { 0 };
+    ram_pressure(previous, headroom.map(|(commit, physical)| (commit, physical.saturating_sub(reserve))))
+}
+
+#[test]
+fn compact_reserve_only_advances_physical_pressure() {
+    let gib = 1u64 << 30;
+    let sample = Some((8 * gib, 5 * gib / 2));
+    assert!(reserve_pressure(false, sample, true));
+    assert!(!reserve_pressure(false, sample, false));
+    assert!(reserve_pressure(true, Some((8 * gib, 3 * gib)), true));
+    assert!(!reserve_pressure(true, Some((3 * gib, 4 * gib)), true));
+    assert!(reserve_pressure(true, None, true));
+}
+
 fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = headroom else { return previous };
     commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
@@ -389,7 +405,9 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
-    let ram = ram_pressure(low_ram(), headroom);
+    // Start trimming spares before the OS starts aggressively reclaiming
+    // working sets. Keep the actual sample for the critical 1 GiB floor.
+    let ram = reserve_pressure(low_ram(), headroom, crate::pipeline::compact_memory());
     LOW_RAM.store(ram, Ordering::Relaxed);
     if ram {
         crate::pager::reclaim_kept();
@@ -712,7 +730,8 @@ fn release(kind: Kind, released: Option<Heap>) {
 }
 
 fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
-    if f.over_budget() {
+    if f.over_budget() || (tight && f.budget != 0
+        && f.used >= f.target() && f.budget.saturating_sub(f.used) < (192 << 20)) {
         Some(OVER_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
@@ -925,14 +944,15 @@ mod tests {
     }
 
     #[test]
-    fn only_over_budget_cards_use_the_short_spare_timeout() {
+    fn tight_cards_trim_spares_before_the_budget_is_exhausted() {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget - (192 << 20), ..f }, tight), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), tight.then_some(OVER_BUDGET_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);

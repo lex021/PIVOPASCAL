@@ -3668,7 +3668,7 @@ fn make_inner(
             if crate::texevents::takes(view) {
                 return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
-            if let Some(view) = placed_texture_with(view, true) {
+            if let Some((view, _pin)) = placed_texture_with(view, true) {
                 let made = make_inner(&view, at);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
@@ -3865,12 +3865,12 @@ fn make_event_found(
 /// of the resource made for that memory (on first use); one in another
 /// format, of the memory of a texture the host writes, that the pair table
 /// casts (`crate::formatviews`), as a view of that texture.
-pub(crate) fn placed_texture(view: &View) -> Option<View> {
+pub(crate) fn placed_texture(view: &View) -> Option<(View, Option<crate::resource::PlacedPin>)> {
     placed_texture_with(view, false)
 }
 
 /// [`placed_texture`]; `making`: for the making of a slot, counted.
-fn placed_texture_with(view: &View, making: bool) -> Option<View> {
+fn placed_texture_with(view: &View, making: bool) -> Option<(View, Option<crate::resource::PlacedPin>)> {
     const BUFFER: u32 = 1;
     use crate::formatviews::{N, add};
     let View::Placed(false, resource, desc) = view else {
@@ -3891,7 +3891,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
                 add(N::Views, 1);
                 copy.note_cast_view();
             }
-            return Some(View::Shader(written as usize, words));
+            return Some((View::Shader(written as usize, words), None));
         }
         Some(Err(why)) if making => add(
             match why {
@@ -3903,7 +3903,7 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
         _ => {}
     }
     let texture = crate::resource::texture_at(address, resource)?;
-    Some(View::Shader(texture as usize, words))
+    Some((View::Shader(texture.address(), words), Some(texture)))
 }
 
 /// What a use of a texture view finds the view to be (`crate::draw`'s
@@ -3919,8 +3919,9 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 /// - a host copy is made once, with its twin, before the staged view's own
 ///   host view is made of it, and is kept until the title releases the
 ///   texture, which ends the views of it (`super::stage::forgot`; the
-///   textures made for placed views are kept for the run).
+///   textures made for placed views are pinned while staged).
 pub(crate) struct TextureUse {
+    _pin: Option<crate::resource::PlacedPin>,
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
     pub(crate) placed: Option<View>,
@@ -3991,7 +3992,10 @@ impl TextureSide {
 /// and of nothing.
 pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
     const BUFFER: u32 = 1;
-    let placed = placed_texture(view);
+    let (placed, pin) = match placed_texture(view) {
+        Some((v, pin)) => (Some(v), pin),
+        None => (None, None),
+    };
     let shown = placed.as_ref().unwrap_or(view);
     let texture = match shown {
         View::Shader(r, _) | View::Unordered(r, ..) => {
@@ -4004,7 +4008,7 @@ pub(crate) fn texture_use(view: &View) -> Option<TextureUse> {
         return None;
     }
     let side = TextureSide::of(shown, placed.is_some());
-    Some(TextureUse { placed, side })
+    Some(TextureUse { placed, side, _pin: pin })
 }
 
 /// Diagnostics builds: at every use of a
