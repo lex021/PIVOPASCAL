@@ -8,23 +8,23 @@ A Windows x64 project based on [LarpCity](https://github.com/larpcity/larp) for 
 
 ## Windows download
 
-**[Download PIVOPASCAL v0.7.0 · VRAM Guard · Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.0/PIVOPASCAL-v0.7.0-Windows-x64.zip)** · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.0/PIVOPASCAL-v0.7.0-Windows-x64.zip.sha256) · [Release notes / Инструкция на русском](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.7.0) · [Release source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.0)
+**[Download PIVOPASCAL v0.7.1 · City · Windows x64](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.1/PIVOPASCAL-v0.7.1-Windows-x64.zip)** · [SHA-256](https://github.com/lex021/PIVOPASCAL/releases/download/v0.7.1/PIVOPASCAL-v0.7.1-Windows-x64.zip.sha256) · [Release notes / Инструкция на русском](https://github.com/lex021/PIVOPASCAL/releases/tag/v0.7.1) · [Release source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.1)
 
 1. Extract the ZIP to a new writable folder. Close the game and back up your previous `data` folder before transferring `data/7952987A/saves` and, optionally, `data/7952987A/settings.ini` to the same paths in the new folder.
 2. Run **Run Game Pascal.cmd** and select the folder containing your own Xbox Series `game_scarlett_master.exe`. The first run builds local caches. The launcher uses your saved settings. New profiles start with FSR Balanced and frame generation off.
 3. Press **F9** to cycle between compact statistics, detailed statistics and a hidden panel. Use **F10** for settings. The optional **Play** scripts select XeSS or MVFG ×4 for one session. The first XeSS launch downloads and verifies the Intel SDK.
 
-> **Known issue** · One GTX 1070 Ti session ended with a Direct3D 12 timeout (DXGI_ERROR_DEVICE_HUNG, 0x887A0006). Long-session stability is still under investigation.
+> Bright spots may remain on indoor fabrics. Long-session stability and FPS on 16 GiB machines still need in-game verification.
 
 ## Results
 
-**Submit20-23 · VRAM Guard** limits persistent Corner buffers on 8 GiB cards, retries deferred texture cleanup and reclaims cold read-only copies when VRAM runs low. Both irradiance-cache passes are enabled. Screen probes are disabled to reduce excessive indoor highlights. Detailed logging and profiling are off by default.
+**Submit20-23 · City** restores the v0.6.0 renderer and shader pack. Screen probes and both irradiance-cache passes are enabled. The runtime adjusts Corner memory to the GPU budget. On PCs with up to 16 GiB of installed RAM, it uses a smaller page cache and reduces background compilation and decompression cache usage under memory pressure. DirectStorage protects overlapping writes on all systems.
 
-The earlier severe slowdown did not recur in the test session. A sustained FPS improvement remains unverified. For a useful comparison, use the same scene, camera and graphics settings after the cache warms up. Disable frame generation to compare game-rendered frames. [Corner test guide](https://github.com/lex021/PIVOPASCAL/blob/v0.7.0/docs/corner-pascal.md).
+Compare the same route, camera, time of day and upscaling preset after warming the cache. Disable frame generation to compare game-rendered frames. [Testing guide](https://github.com/lex021/PIVOPASCAL/blob/v0.7.1/docs/city-060.md).
 
 ## Adaptive rendering
 
-The sections below describe the experimental source on this branch. For the shipped runtime, see [the v0.7.0 source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.0).
+The sections below describe the experimental source on this branch. For the shipped runtime, see [the v0.7.1 source](https://github.com/lex021/PIVOPASCAL/tree/v0.7.1).
 
 The renderer samples eligible GPU work with Direct3D 12 timestamp queries. It groups similar workloads, tries compatible routes and switches only when the measured difference clears a margin. The renderer can choose a different winner for another shader pair, viewport or batch size.
 
